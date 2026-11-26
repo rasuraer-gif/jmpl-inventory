@@ -71,6 +71,9 @@ const WaitingVisualModule = (() => {
     const lastRecordMap = buildLastRecordMap(batches);
 
     const totalQty = batches.reduce((sum, b) => sum + getInputQty(b, lastRecordMap), 0);
+    const prevActiveTab = document.querySelector('#wv-tabs .tab-btn.active');
+    const tabType = prevActiveTab ? prevActiveTab.dataset.tab : 'pending';
+    const isHistory = tabType === 'history';
 
     el.innerHTML = `
       <div class="animate-in">
@@ -85,10 +88,10 @@ const WaitingVisualModule = (() => {
           <div class="stat-card blue"><div class="stat-label">Total Processed</div><div class="stat-value blue">${history.length}</div></div>
         </div>
         <div class="tabs" id="wv-tabs">
-          <button class="tab-btn active" data-tab="pending">Pending Batches</button>
-          <button class="tab-btn" data-tab="history">History</button>
+          <button class="tab-btn ${!isHistory ? 'active' : ''}" data-tab="pending">Pending Batches</button>
+          <button class="tab-btn ${isHistory ? 'active' : ''}" data-tab="history">History</button>
         </div>
-        <div id="wv-content">${pendingTab(batches, lastRecordMap)}</div>
+        <div id="wv-content">${isHistory ? historyTab() : pendingTab(batches, lastRecordMap)}</div>
       </div>
       ${processModal()}${rejectModal()}${allocateModal()}`;
 

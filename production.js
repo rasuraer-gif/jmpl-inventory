@@ -275,13 +275,13 @@ const ProductionModule = (() => {
             <div class="form-group" style="flex:1;">
               <label class="form-label">Destination Stage <span class="required">*</span></label>
               <select id="prod-sub-destination" class="form-control" onchange="ProductionModule.onSubDestinationChange()">
-                <option value="production">Production</option>
-                <option value="cryogenic">Cryogenic</option>
                 <option value="deflashing">Manual DE Flashing</option>
+                <option value="cryogenic">Cryogenic</option>
                 <option value="waiting-trimming">Waiting for Trimming</option>
                 <option value="trimming">Trimming</option>
                 <option value="post-curing">Post Curing</option>
                 <option value="visual">Visual Inspection</option>
+                <option value="production">Production (WIP)</option>
               </select>
             </div>
           </div>
@@ -829,9 +829,14 @@ const ProductionModule = (() => {
         return;
       }
 
-      await DB.StageRecords.insertAsync({ batchId, stage:'production', inputQty, outputQty, lossQty, vendorId: vendorId || '', movedTo:destination, movedFrom:'production', date:dateStr, recordedBy:session?.userId, notes });
-      if (lossQty > 0) await DB.LossTracker.insertAsync({ batchId, stage:'production', lossQty, date:dateStr, jmrefNo:batch.jmrefNo, partNo:batch.partNo });
-      await DB.Batches.updateAsync(batchId, { currentStage: destination, initialQty: outputQty, vendorId: vendorId || '' });
+      const moveOps = [
+        { type: 'insert', table: 'stageRecords', record: { batchId, stage:'production', inputQty, outputQty, lossQty, vendorId: vendorId || '', movedTo:destination, movedFrom:'production', date:dateStr, recordedBy:session?.userId, notes } },
+        { type: 'update', table: 'batches', id: batchId, changes: { currentStage: destination, initialQty: outputQty, vendorId: vendorId || '' } }
+      ];
+      if (lossQty > 0) {
+        moveOps.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'production', lossQty, date:dateStr, jmrefNo:batch.jmrefNo, partNo:batch.partNo } });
+      }
+      await DB.commitBatchAsync(moveOps);
       document.getElementById('prod-move-modal').classList.add('hidden');
       showToast('Batch moved to ' + destination, 'success');
       App.navigate(App.current);
@@ -922,6 +927,10 @@ const ProductionModule = (() => {
         part.moulds.forEach(m => {
           mouldSelect.innerHTML += `<option value="${m.mouldNo}">Mould ${m.mouldNo} (${m.mouldType || 'Yet to be assigned'} - Cav: ${m.cavities || '—'})</option>`;
         });
+        if (part.moulds.length === 1) {
+          mouldSelect.value = String(part.moulds[0].mouldNo);
+          onMouldChange();
+        }
       }
     }
     
@@ -1310,15 +1319,15 @@ const ProductionModule = (() => {
         destSelect.value = (prevVal && prevVal !== 'production') ? prevVal : 'cryogenic';
       } else {
         destSelect.innerHTML = `
-          <option value="production">Production</option>
-          <option value="cryogenic">Cryogenic</option>
           <option value="deflashing">Manual DE Flashing</option>
+          <option value="cryogenic">Cryogenic</option>
           <option value="waiting-trimming">Waiting for Trimming</option>
           <option value="trimming">Trimming</option>
           <option value="post-curing">Post Curing</option>
           <option value="visual">Visual Inspection</option>
+          <option value="production">Production (WIP)</option>
         `;
-        destSelect.value = prevVal || 'production';
+        destSelect.value = (prevVal && prevVal !== 'production') ? prevVal : 'deflashing';
       }
     }
 
@@ -1409,6 +1418,33 @@ const ProductionModule = (() => {
           }
         } else {
           showToast('Mould is not registered in Mould Tracking database.', 'warning');
+        }
+
+        // Auto-select Destination Stage according to mould firstProcess / processFlow
+        const destSelect = document.getElementById('prod-sub-destination');
+        if (destSelect) {
+          const firstProc = (m.firstProcess || '').trim().toLowerCase();
+          const pFlow = (m.processFlow || '').trim().toUpperCase();
+          let targetDest = '';
+
+          if (firstProc.includes('cryogenic') || pFlow.startsWith('C+') || pFlow === 'C') {
+            targetDest = 'cryogenic';
+          } else if (firstProc.includes('flash') || firstProc.includes('deflashing') || pFlow.startsWith('FL+') || pFlow === 'FL') {
+            targetDest = 'deflashing';
+          } else if (firstProc.includes('trim') || pFlow.startsWith('T+') || pFlow === 'T') {
+            targetDest = 'waiting-trimming';
+          } else if (firstProc.includes('post') || pFlow.startsWith('PC+') || pFlow === 'PC') {
+            targetDest = 'post-curing';
+          } else if (firstProc.includes('visual') || pFlow.startsWith('VI+') || pFlow === 'VI') {
+            targetDest = 'visual';
+          } else if (firstProc) {
+            targetDest = 'deflashing';
+          }
+
+          if (targetDest && Array.from(destSelect.options).some(o => o.value === targetDest)) {
+            destSelect.value = targetDest;
+            onSubDestinationChange();
+          }
         }
       } else {
         typeInp.value = '';
@@ -1599,34 +1635,46 @@ const ProductionModule = (() => {
         rmConsumedQty: rmConsumedQty || 0
       });
       
+      const followUpOps = [];
       if (type === 'subcontractor' || dest !== 'production') {
-        // Directly log StageRecord and transition out of production
-        await DB.StageRecords.insertAsync({
-          batchId: batch.id,
-          stage: 'production',
-          inputQty: qty,
-          outputQty: qty,
-          lossQty: 0,
-          vendorId: vendorId || '',
-          movedTo: dest,
-          movedFrom: 'production',
-          date: prodDate,
-          recordedBy: session?.userId,
-          notes: notes || defaultNotes
+        followUpOps.push({
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId: batch.id,
+            stage: 'production',
+            inputQty: qty,
+            outputQty: qty,
+            lossQty: 0,
+            vendorId: vendorId || '',
+            movedTo: dest,
+            movedFrom: 'production',
+            date: prodDate,
+            recordedBy: session?.userId,
+            notes: notes || defaultNotes
+          }
         });
       }
 
       if (type !== 'subcontractor') {
-        await DB.ProductionRecords.insertAsync({ 
-          batchId: batch.id, 
-          operatorId: opId || null, 
-          noOfLifts: lifts, 
-          date: prodDate, 
-          shift,
-          trNo,
-          pressNo,
-          createdBy: session?.userId 
+        followUpOps.push({
+          type: 'insert',
+          table: 'productionRecords',
+          record: {
+            batchId: batch.id,
+            operatorId: opId || null,
+            noOfLifts: lifts,
+            date: prodDate,
+            shift,
+            trNo,
+            pressNo,
+            createdBy: session?.userId
+          }
         });
+      }
+
+      if (followUpOps.length > 0) {
+        await DB.commitBatchAsync(followUpOps);
       }
       
       showToast('Batch ' + batch.batchNo + ' created successfully', 'success');

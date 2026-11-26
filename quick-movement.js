@@ -444,74 +444,99 @@ const QuickMovementModule = (() => {
 
     try {
       const qmNote = notes ? `${notes} (⚡ Quick Movement)` : `⚡ Quick Movement to ${STAGE_LABELS[_nextStage] || _nextStage}`;
+      const moveOps = [];
 
       // Insert Stage Record
-      await DB.StageRecords.insertAsync({
-        batchId: b.id,
-        stage: b.currentStage,
-        inputQty: _inputQty,
-        outputQty: outVal,
-        lossQty: lossQty,
-        vendorId: vendorId || b.vendorId || '',
-        inspectorName: b.currentStage === 'visual' ? currentUserName : undefined,
-        movedTo: _nextStage,
-        movedFrom: b.currentStage,
-        date: dateStr,
-        recordedBy: currentUserId,
-        recordedByName: currentUserName,
-        userId: currentUserId,
-        userName: currentUserName,
-        actionType: 'quick_movement',
-        notes: qmNote
-      });
-
-      // Update Batch current stage and handle Store completion
-      if (_nextStage === 'store') {
-        await DB.StageRecords.insertAsync({
+      moveOps.push({
+        type: 'insert',
+        table: 'stageRecords',
+        record: {
           batchId: b.id,
-          stage: 'store',
-          inputQty: outVal,
-          outputQty: 0,
-          lossQty: 0,
+          stage: b.currentStage,
+          inputQty: _inputQty,
+          outputQty: outVal,
+          lossQty: lossQty,
+          vendorId: vendorId || b.vendorId || '',
+          inspectorName: b.currentStage === 'visual' ? currentUserName : undefined,
+          movedTo: _nextStage,
           movedFrom: b.currentStage,
-          movedTo: 'store',
           date: dateStr,
           recordedBy: currentUserId,
           recordedByName: currentUserName,
           userId: currentUserId,
           userName: currentUserName,
           actionType: 'quick_movement',
-          notes: 'Received in Store via ⚡ Quick Movement'
+          notes: qmNote
+        }
+      });
+
+      // Update Batch current stage and handle Store completion
+      if (_nextStage === 'store') {
+        moveOps.push({
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId: b.id,
+            stage: 'store',
+            inputQty: outVal,
+            outputQty: 0,
+            lossQty: 0,
+            movedFrom: b.currentStage,
+            movedTo: 'store',
+            date: dateStr,
+            recordedBy: currentUserId,
+            recordedByName: currentUserName,
+            userId: currentUserId,
+            userName: currentUserName,
+            actionType: 'quick_movement',
+            notes: 'Received in Store via ⚡ Quick Movement'
+          }
         });
-        await DB.Batches.updateAsync(b.id, {
-          status: 'completed',
-          currentStage: 'store',
-          completedAt: new Date().toISOString(),
-          remainingQty: outVal,
-          vendorId: null
+        moveOps.push({
+          type: 'update',
+          table: 'batches',
+          id: b.id,
+          changes: {
+            status: 'completed',
+            currentStage: 'store',
+            completedAt: new Date().toISOString(),
+            remainingQty: outVal,
+            vendorId: null
+          }
         });
       } else {
-        await DB.Batches.updateAsync(b.id, {
-          currentStage: _nextStage,
-          vendorId: vendorId || b.vendorId || ''
+        moveOps.push({
+          type: 'update',
+          table: 'batches',
+          id: b.id,
+          changes: {
+            currentStage: _nextStage,
+            vendorId: vendorId || b.vendorId || ''
+          }
         });
       }
 
       // Track loss in LossTracker if loss > 0
       if (lossQty > 0) {
-        await DB.LossTracker.insertAsync({
-          batchId: b.id,
-          stage: b.currentStage,
-          lossQty,
-          date: dateStr,
-          jmrefNo: b.jmrefNo,
-          partNo: b.partNo,
-          reason: notes || 'Quick Move scrap loss',
-          recordedBy: currentUserId,
-          recordedByName: currentUserName,
-          userId: currentUserId
+        moveOps.push({
+          type: 'insert',
+          table: 'lossTracker',
+          record: {
+            batchId: b.id,
+            stage: b.currentStage,
+            lossQty,
+            date: dateStr,
+            jmrefNo: b.jmrefNo,
+            partNo: b.partNo,
+            reason: notes || 'Quick Move scrap loss',
+            recordedBy: currentUserId,
+            recordedByName: currentUserName,
+            userId: currentUserId
+          }
         });
       }
+
+      await DB.commitBatchAsync(moveOps);
 
       showToast(`⚡ Batch ${b.batchNo} moved to ${STAGE_LABELS[_nextStage] || _nextStage}`, 'success');
 

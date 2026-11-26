@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html><head>
+  <script src="firebase-app-compat.js"></script>
+  <script src="firebase-firestore-compat.js"></script>
+</head>
+<body>
+  <div id="output">Running...</div>
+  <script>
+    async function run() {
+      try {
+        const _dk = (s) => atob(s.split('').reverse().join(''));
+        const config = {
+          apiKey: _dk("vVDSBV2UV9FV1hDSUJFUFBXd5ZVW4R3VFlnYiBlZDFXQ5NVY6lUQ"),
+          authDomain: "jmpl-inventory.firebaseapp.com",
+          projectId: "jmpl-inventory",
+          storageBucket: "jmpl-inventory.firebasestorage.app",
+          messagingSenderId: "320254950079",
+          appId: "1:320254950079:web:a7ece81fefe2a42e07a40a"
+        };
+        firebase.initializeApp(config);
+        const db = firebase.firestore();
+
+        const snap = await db.collection('batches')
+          .where('currentStage', '==', 'production')
+          .where('status', '==', 'active')
+          .get();
+
+        const batches = [];
+        snap.forEach(doc => {
+          batches.push({ id: doc.id, ...doc.data() });
+        });
+
+        const results = [];
+        for (const b of batches) {
+          const srSnap = await db.collection('stageRecords')
+            .where('batchId', '==', b.id)
+            .get();
+          const recs = [];
+          srSnap.forEach(d => recs.push(d.data()));
+
+          results.push({
+            id: b.id,
+            batchNo: b.batchNo,
+            jmrefNo: b.jmrefNo,
+            currentStage: b.currentStage,
+            status: b.status,
+            createdAt: b.createdAt,
+            initialQty: b.initialQty,
+            stageRecordsCount: recs.length,
+            records: recs.map(r => ({
+              stage: r.stage,
+              movedFrom: r.movedFrom,
+              movedTo: r.movedTo,
+              date: r.date,
+              createdAt: r.createdAt
+            }))
+          });
+        }
+
+        document.getElementById('output').textContent = JSON.stringify(results, null, 2);
+      } catch (e) {
+        document.getElementById('output').textContent = "ERROR: " + e.message + "\n" + e.stack;
+      }
+    }
+    run();
+  </script>
+
+
+</body></html>

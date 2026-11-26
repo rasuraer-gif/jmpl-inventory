@@ -41,6 +41,10 @@ const VisualModule = (() => {
     const monthLoss = DB.LossTracker.byStage('visual').filter(l=>(l.date||'').startsWith(thisMonth)).reduce((s,l)=>s+(l.lossQty||0),0);
     const inspectors = DB.Inspectors.active();
     const totalQty = batches.reduce((sum, b) => sum + getInputQty(b.id), 0);
+    const prevActiveTab = document.querySelector('#vis-tabs .tab-btn.active');
+    const tabType = prevActiveTab ? prevActiveTab.dataset.tab : 'pending';
+    const isHistory = tabType === 'history';
+
     el.innerHTML = `
       <div class="animate-in">
         <div class="mb-6"><h2 class="font-bold" style="font-size:20px;">Visual Inspection</h2><p class="text-sm text-muted mt-1">Inspect batches and record visual defects</p></div>
@@ -52,10 +56,10 @@ const VisualModule = (() => {
           <div class="stat-card purple"><div class="stat-label">Inspectors Active</div><div class="stat-value purple">${inspectors.length}</div></div>
         </div>
         <div class="tabs" id="vis-tabs">
-          <button class="tab-btn active" data-tab="pending">Pending Batches</button>
-          <button class="tab-btn" data-tab="history">History</button>
+          <button class="tab-btn ${!isHistory ? 'active' : ''}" data-tab="pending">Pending Batches</button>
+          <button class="tab-btn ${isHistory ? 'active' : ''}" data-tab="history">History</button>
         </div>
-        <div id="vis-content">${pendingTab(batches)}</div>
+        <div id="vis-content">${isHistory ? historyTab() : pendingTab(batches)}</div>
       </div>
       ${processModal()}${rejectModal()}`;
     document.querySelectorAll('#vis-tabs .tab-btn').forEach(btn => {

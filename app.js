@@ -152,6 +152,34 @@ var STAGE_LABELS = window.STAGE_LABELS = window.STAGE_LABELS || {
   store: 'Store'
 };
 
+function generateQRCodeDataUri(text, size = 240) {
+  if (!text) return '';
+  const cleanText = String(text).trim();
+  const QRCodeLib = window.QRCode || (window.opener && window.opener.QRCode);
+  if (!QRCodeLib) return '';
+  try {
+    const div = document.createElement('div');
+    const level = (QRCodeLib.CorrectLevel && (QRCodeLib.CorrectLevel.L !== undefined)) ? QRCodeLib.CorrectLevel.L : 1;
+    new QRCodeLib(div, {
+      text: cleanText,
+      width: size,
+      height: size,
+      correctLevel: level
+    });
+    const canvas = div.querySelector('canvas');
+    if (canvas && canvas.toDataURL) {
+      return canvas.toDataURL('image/png');
+    }
+    const img = div.querySelector('img');
+    if (img && img.src && img.src.startsWith('data:')) {
+      return img.src;
+    }
+  } catch (err) {
+    console.warn('generateQRCodeDataUri error for:', cleanText, err);
+  }
+  return '';
+}
+
 function printBarcode(batchId, isDuplicate = false) {
   const batch = DB.Batches.find(batchId);
   if (!batch) { showToast('Batch not found', 'error'); return; }
@@ -162,7 +190,7 @@ function printBarcode(batchId, isDuplicate = false) {
     return;
   }
 
-  const isReprocess = !!(batch.isReprocess || batch.isLossReprocess || (batch.batchNo && (batch.batchNo.includes('-REP') || batch.batchNo.includes('-LREP'))));
+  const isReprocess = !!(batch.isReprocess || batch.isLossReprocess || (batch.batchNo && (batch.batchNo.includes('REP') || batch.batchNo.includes('LREP'))));
   const parent = batch.parentBatchId ? (DB.Batches.find(batch.parentBatchId) || {}) : {};
   const effectiveMouldNo = batch.mouldNo != null ? batch.mouldNo : (parent.mouldNo != null ? parent.mouldNo : null);
   const effectiveInternalBatchNo = batch.internalBatchNo || parent.internalBatchNo || '—';
@@ -185,6 +213,8 @@ function printBarcode(batchId, isDuplicate = false) {
   const reprocessBannerHtml = isReprocess
     ? `<div class="duplicate-tag reprocess-tag" style="font-size: 4pt !important; line-height: 1.1; font-weight: 900; letter-spacing: 0.2px; border: 1px solid #000; background: #fff; color: #000; padding: 0.5px 1px; width: 100%; box-sizing: border-box; text-align: center; margin: 0.5px 0;">****Reprocess(${targetStageName})***</div>`
     : '';
+
+  const qrDataUri = generateQRCodeDataUri(batch.batchNo, 240);
 
   const detailRowsHtml = batch.isStockUpload ? `
     <div class="detail-row">
@@ -219,10 +249,6 @@ function printBarcode(batchId, isDuplicate = false) {
     <div class="detail-row">
       <span class="label">Reprocess Qty:</span>
       <span class="value">${formatNum(batch.initialQty || batch.currentQty || 0)} pcs</span>
-    </div>
-    <div class="detail-row">
-      <span class="label">Parent Batch:</span>
-      <span class="value">${batch.parentBatchNo || parent.batchNo || '—'}</span>
     </div>
     <div class="detail-row">
       <span class="label">Mould No:</span>
@@ -438,7 +464,9 @@ function printBarcode(batchId, isDuplicate = false) {
         ${reprocessBannerHtml}
         <div class="qr-wrapper">
           <div class="flow-text-left">${processFlow}</div>
-          <div id="qrcode-box" data-batch="${batch.batchNo}" style="width: 19mm; height: 19mm; display: flex; align-items: center; justify-content: center;"></div>
+          <div id="qrcode-box" data-batch="${batch.batchNo}" style="width: 19mm; height: 19mm; display: flex; align-items: center; justify-content: center;">
+            ${qrDataUri ? `<img src="${qrDataUri}" class="qr-image" style="width: 19mm; height: 19mm; display: block; image-rendering: pixelated;" />` : ''}
+          </div>
           <div class="flow-text-right">IB: ${effectiveInternalBatchNo}</div>
         </div>
         <div class="batch-no-display" style="font-size: 7.5px; font-weight: bold; letter-spacing: 0.2px; margin-bottom: 1.5px; border: 1px solid #000; padding: 1px 2px; border-radius: 2px; background: #f3f4f6; text-align: center; white-space: nowrap; max-width: 100%; box-sizing: border-box; overflow: hidden;">${batch.batchNo}</div>
@@ -452,10 +480,13 @@ function printBarcode(batchId, isDuplicate = false) {
         function autoFitBatchNumbers() {
           document.querySelectorAll('.batch-no-display').forEach(function(el) {
             var maxW = el.clientWidth || el.offsetWidth;
+            if (!maxW && el.parentElement) {
+              maxW = el.parentElement.clientWidth - 4;
+            }
             if (!maxW) return;
             var computed = window.getComputedStyle(el);
-            var fs = parseFloat(computed.fontSize) || 10;
-            while (el.scrollWidth > maxW && fs > 3.5) {
+            var fs = parseFloat(computed.fontSize) || 7.5;
+            while (el.scrollWidth > maxW && fs > 3.0) {
               fs -= 0.2;
               el.style.fontSize = fs.toFixed(1) + 'px';
               el.style.letterSpacing = '-0.15px';
@@ -469,44 +500,43 @@ function printBarcode(batchId, isDuplicate = false) {
           setTimeout(function() {
             window.focus();
             window.print();
-          }, 200);
+          }, 150);
         }
         window.onafterprint = function() {
           try { window.close(); } catch(e) {}
         };
         function renderQR() {
+          autoFitBatchNumbers();
           const box = document.getElementById('qrcode-box');
           if (!box) { triggerPrint(); return; }
+          const existingImg = box.querySelector('img.qr-image');
+          if (existingImg && existingImg.complete && existingImg.naturalWidth > 0) {
+            setTimeout(triggerPrint, 100);
+            return;
+          }
           const batchNo = box.getAttribute('data-batch');
           const QRCodeLib = window.QRCode || (window.opener && window.opener.QRCode);
-          if (QRCodeLib) {
+          if (QRCodeLib && batchNo) {
             try {
+              box.innerHTML = '';
               new QRCodeLib(box, {
                 text: batchNo,
                 width: 240,
                 height: 240,
-                correctLevel: QRCodeLib.CorrectLevel ? QRCodeLib.CorrectLevel.M : 0
+                correctLevel: (QRCodeLib.CorrectLevel && QRCodeLib.CorrectLevel.L !== undefined) ? QRCodeLib.CorrectLevel.L : 1
               });
-              setTimeout(triggerPrint, 250);
+              setTimeout(triggerPrint, 200);
               return;
             } catch (e) {
-              console.warn("Local QRCode render failed, falling back to image", e);
+              console.warn("Local QRCode render failed", e);
             }
           }
-          const img = document.createElement('img');
-          img.className = 'qr-image';
-          img.style.width = '19mm';
-          img.style.height = '19mm';
-          img.src = 'https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=' + encodeURIComponent(batchNo);
-          img.onload = triggerPrint;
-          img.onerror = triggerPrint;
-          box.appendChild(img);
-          setTimeout(triggerPrint, 1500);
+          setTimeout(triggerPrint, 250);
         }
         if (document.readyState === 'complete') {
           renderQR();
         } else {
-          window.onload = renderQR;
+          window.addEventListener('load', renderQR);
         }
       </script>
     </body>
@@ -533,7 +563,7 @@ function bulkPrintBarcodes(ids) {
     const batch = DB.Batches.find(batchId);
     if (!batch) return;
 
-    const isReprocess = !!(batch.isReprocess || batch.isLossReprocess || (batch.batchNo && (batch.batchNo.includes('-REP') || batch.batchNo.includes('-LREP'))));
+    const isReprocess = !!(batch.isReprocess || batch.isLossReprocess || (batch.batchNo && (batch.batchNo.includes('REP') || batch.batchNo.includes('LREP'))));
     const parent = batch.parentBatchId ? (DB.Batches.find(batch.parentBatchId) || {}) : {};
     const effectiveMouldNo = batch.mouldNo != null ? batch.mouldNo : (parent.mouldNo != null ? parent.mouldNo : null);
     const effectiveInternalBatchNo = batch.internalBatchNo || parent.internalBatchNo || '—';
@@ -556,6 +586,8 @@ function bulkPrintBarcodes(ids) {
     const reprocessBannerHtml = isReprocess
       ? `<div class="duplicate-tag reprocess-tag" style="font-size: 4pt !important; line-height: 1.1; font-weight: 900; letter-spacing: 0.2px; border: 1px solid #000; background: #fff; color: #000; padding: 0.5px 1px; width: 100%; box-sizing: border-box; text-align: center; margin: 0.5px 0;">****Reprocess(${targetStageName})***</div>`
       : '';
+
+    const qrDataUri = generateQRCodeDataUri(batch.batchNo, 240);
 
     const detailRowsHtml = batch.isStockUpload ? `
       <div class="detail-row" style="display: flex; justify-content: space-between; align-items: center; font-size: 7px; line-height: 1.25; border-bottom: 0.5px dashed #ccc; padding-bottom: 0.5px; margin-bottom: 0.5px;">
@@ -591,10 +623,6 @@ function bulkPrintBarcodes(ids) {
         <span class="label" style="font-weight: bold; text-transform: uppercase; font-size: 7px; color: #333;">Reprocess Qty:</span>
         <span class="value" style="font-weight: bold; font-size: 7.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #000;">${formatNum(batch.initialQty || batch.currentQty || 0)} pcs</span>
       </div>
-      <div class="detail-row" style="display: flex; justify-content: space-between; align-items: center; font-size: 7px; line-height: 1.25; border-bottom: 0.5px dashed #ccc; padding-bottom: 0.5px; margin-bottom: 0.5px;">
-        <span class="label" style="font-weight: bold; text-transform: uppercase; font-size: 7px; color: #333;">Parent Batch:</span>
-        <span class="value" style="font-weight: bold; font-size: 7.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #000;">${batch.parentBatchNo || parent.batchNo || '—'}</span>
-      </div>
       <div class="detail-row" style="display: flex; justify-content: space-between; align-items: center; font-size: 7px; line-height: 1.25; border-bottom: none; padding-bottom: 0; margin-bottom: 0;">
         <span class="label" style="font-weight: bold; text-transform: uppercase; font-size: 7px; color: #333;">Mould No:</span>
         <span class="value" style="font-weight: bold; font-size: 7.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #000;">${effectiveMouldNo != null ? effectiveMouldNo : '—'} (${mouldType})</span>
@@ -628,7 +656,9 @@ function bulkPrintBarcodes(ids) {
         ${reprocessBannerHtml}
         <div class="qr-wrapper" style="position: relative; display: flex; align-items: center; justify-content: center; width: 100%; height: 20mm; margin: 1mm 0;">
           <div class="flow-text-left" style="position: absolute; left: 0; top: 50%; transform: translateY(-50%); writing-mode: vertical-rl; font-size: 6.5px; font-weight: bold; text-transform: uppercase; color: #000; letter-spacing: 0.2px; white-space: nowrap; height: 18mm; display: flex; align-items: center; justify-content: center; text-align: center; border-right: 0.5px dashed #000; padding-right: 2px;">${processFlow}</div>
-          <div class="qr-box" data-batch="${batch.batchNo}" style="width: 19mm; height: 19mm; display: flex; align-items: center; justify-content: center;"></div>
+          <div class="qr-box" data-batch="${batch.batchNo}" style="width: 19mm; height: 19mm; display: flex; align-items: center; justify-content: center;">
+            ${qrDataUri ? `<img src="${qrDataUri}" class="qr-image" style="width: 19mm; height: 19mm; display: block; image-rendering: pixelated;" />` : ''}
+          </div>
           <div class="flow-text-right" style="position: absolute; right: 0; top: 50%; transform: translateY(-50%); writing-mode: vertical-rl; font-size: 6.5px; font-weight: bold; text-transform: uppercase; color: #000; letter-spacing: 0.2px; white-space: nowrap; height: 18mm; display: flex; align-items: center; justify-content: center; text-align: center; border-left: 0.5px dashed #000; padding-left: 2px;">IB: ${effectiveInternalBatchNo}</div>
         </div>
         <div class="batch-no-display" style="font-size: 7.5px; font-weight: bold; letter-spacing: 0.2px; margin-bottom: 1.5px; border: 1px solid #000; padding: 1px 2px; border-radius: 2px; background: #f3f4f6; text-align: center; white-space: nowrap; max-width: 100%; box-sizing: border-box; overflow: hidden;">${batch.batchNo}</div>
@@ -643,6 +673,7 @@ function bulkPrintBarcodes(ids) {
     <html>
     <head>
       <title>Bulk Print Labels</title>
+      <base href="${window.location.origin}${window.location.pathname.substring(0, window.location.pathname.lastIndexOf('/') + 1)}">
       <style>
         @page { size: 40mm 60mm; margin: 0; }
         body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #fff; color: #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -658,10 +689,13 @@ function bulkPrintBarcodes(ids) {
         function autoFitBatchNumbers() {
           document.querySelectorAll('.batch-no-display').forEach(function(el) {
             var maxW = el.clientWidth || el.offsetWidth;
+            if (!maxW && el.parentElement) {
+              maxW = el.parentElement.clientWidth - 4;
+            }
             if (!maxW) return;
             var computed = window.getComputedStyle(el);
-            var fs = parseFloat(computed.fontSize) || 10;
-            while (el.scrollWidth > maxW && fs > 3.5) {
+            var fs = parseFloat(computed.fontSize) || 7.5;
+            while (el.scrollWidth > maxW && fs > 3.0) {
               fs -= 0.2;
               el.style.fontSize = fs.toFixed(1) + 'px';
               el.style.letterSpacing = '-0.15px';
@@ -675,43 +709,45 @@ function bulkPrintBarcodes(ids) {
           setTimeout(function() {
             window.focus();
             window.print();
-          }, 250);
+          }, 150);
         }
         window.onafterprint = function() {
           try { window.close(); } catch(e) {}
         };
         function renderAllQRs() {
+          autoFitBatchNumbers();
           const boxes = document.querySelectorAll('.qr-box');
+          let pendingRender = false;
           const QRCodeLib = window.QRCode || (window.opener && window.opener.QRCode);
           boxes.forEach(function(box) {
+            const existingImg = box.querySelector('img.qr-image');
+            if (existingImg && existingImg.complete && existingImg.naturalWidth > 0) {
+              return;
+            }
             const batchNo = box.getAttribute('data-batch');
             if (!batchNo) return;
             if (QRCodeLib) {
               try {
+                box.innerHTML = '';
                 new QRCodeLib(box, {
                   text: batchNo,
                   width: 240,
                   height: 240,
-                  correctLevel: QRCodeLib.CorrectLevel ? QRCodeLib.CorrectLevel.M : 0
+                  correctLevel: (QRCodeLib.CorrectLevel && QRCodeLib.CorrectLevel.L !== undefined) ? QRCodeLib.CorrectLevel.L : 1
                 });
+                pendingRender = true;
                 return;
               } catch(e) {
                 console.warn("QRCodeLib failed for " + batchNo, e);
               }
             }
-            const img = document.createElement('img');
-            img.className = 'qr-image';
-            img.style.width = '19mm';
-            img.style.height = '19mm';
-            img.src = 'https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=' + encodeURIComponent(batchNo);
-            box.appendChild(img);
           });
-          setTimeout(triggerPrint, 350);
+          setTimeout(triggerPrint, pendingRender ? 250 : 100);
         }
         if (document.readyState === 'complete') {
           renderAllQRs();
         } else {
-          window.onload = renderAllQRs;
+          window.addEventListener('load', renderAllQRs);
         }
       </script>
     </body>
@@ -1138,13 +1174,39 @@ const App = (() => {
       } else if (['batches', 'stageRecords', 'lossTracker', 'recheckTracker', 'sales'].includes(table)) {
         if (dataChangeTimer) clearTimeout(dataChangeTimer);
         dataChangeTimer = setTimeout(() => {
+          const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
+          const activeInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA' || document.activeElement.tagName === 'SELECT');
+
           if (currentModule === 'dashboard') {
-            const activeModal = document.querySelector('.modal-overlay:not(.hidden)');
-            if (!activeModal) {
+            if (!activeModal && typeof renderDashboard === 'function') {
               renderDashboard();
             }
+          } else if (!activeModal && !activeInput && typeof MODULE_MAP[currentModule] === 'function') {
+            try {
+              MODULE_MAP[currentModule]();
+              if (typeof applyBatchTagsToContainer === 'function') {
+                applyBatchTagsToContainer(document.getElementById('content'));
+              }
+            } catch (e) {
+              console.warn('Realtime sync module render warning:', e);
+            }
+          } else if (!activeModal && activeInput) {
+            // User is currently typing in an input (e.g. search filter): wait until blur/debounce before re-render
+            if (dataChangeTimer) clearTimeout(dataChangeTimer);
+            dataChangeTimer = setTimeout(() => {
+              const stillModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
+              const stillInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA' || document.activeElement.tagName === 'SELECT');
+              if (!stillModal && !stillInput && typeof MODULE_MAP[currentModule] === 'function') {
+                try {
+                  MODULE_MAP[currentModule]();
+                  if (typeof applyBatchTagsToContainer === 'function') {
+                    applyBatchTagsToContainer(document.getElementById('content'));
+                  }
+                } catch (e) {}
+              }
+            }, 1500);
           }
-        }, 300);
+        }, 250);
       } else if (table === 'deliveryChallans' && currentModule === 'delivery-challan') {
         if (typeof DeliveryChallanModule !== 'undefined' && typeof DeliveryChallanModule.render === 'function') {
           DeliveryChallanModule.render();

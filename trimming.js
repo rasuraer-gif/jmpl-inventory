@@ -40,6 +40,10 @@ const TrimmingModule = (() => {
     const thisMonth = new Date().toISOString().slice(0,7);
     const monthLoss = DB.LossTracker.byStage('trimming').filter(l=>(l.date||'').startsWith(thisMonth)).reduce((s,l)=>s+(l.lossQty||0),0);
     const totalQty = batches.reduce((sum, b) => sum + getInputQty(b.id), 0);
+    const prevActiveTab = document.querySelector('#trim-tabs .tab-btn.active');
+    const tabType = prevActiveTab ? prevActiveTab.dataset.tab : 'pending';
+    const isHistory = tabType === 'history';
+
     el.innerHTML = `
       <div class="animate-in">
         <div class="mb-6"><h2 class="font-bold" style="font-size:20px;">Trimming</h2><p class="text-sm text-muted mt-1">Process batches through Trimming</p></div>
@@ -50,10 +54,10 @@ const TrimmingModule = (() => {
           <div class="stat-card blue"><div class="stat-label">Total Processed</div><div class="stat-value blue">${history.length}</div></div>
         </div>
         <div class="tabs" id="trim-tabs">
-          <button class="tab-btn active" data-tab="pending">Pending Batches</button>
-          <button class="tab-btn" data-tab="history">History</button>
+          <button class="tab-btn ${!isHistory ? 'active' : ''}" data-tab="pending">Pending Batches</button>
+          <button class="tab-btn ${isHistory ? 'active' : ''}" data-tab="history">History</button>
         </div>
-        <div id="trim-content">${pendingTab(batches)}</div>
+        <div id="trim-content">${isHistory ? historyTab() : pendingTab(batches)}</div>
       </div>
       ${processModal()}${rejectModal()}`;
     document.querySelectorAll('#trim-tabs .tab-btn').forEach(btn => {

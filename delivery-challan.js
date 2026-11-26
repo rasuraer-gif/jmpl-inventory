@@ -672,59 +672,81 @@ const DeliveryChallanModule = (() => {
       const seq = allDCs.filter(d => d.dcNo && d.dcNo.includes(year)).length + 1;
       const dcNo = `DC-JMPL-${year}-${String(seq).padStart(4, '0')}`;
 
-      // Process batch movements
+      // Process batch movements + DC save atomically in one single cloud batch commit
+      const batchOps = [];
       for (const item of jwItems) {
         const b = item.batch;
         if (moveBatches) {
           if (!item.isAlreadyAtDestination) {
-            await DB.StageRecords.insertAsync({
-              batchId: b.id,
-              stage: b.currentStage,
-              inputQty: item.qty,
-              outputQty: item.qty,
-              lossQty: 0,
-              vendorId: jwVendorId,
-              movedTo: destStage,
-              movedFrom: b.currentStage,
-              date: dateStr,
-              recordedBy: session?.userId || 'unknown',
-              notes: `Dispatched via Job Work DC ${dcNo}`
+            batchOps.push({
+              type: 'insert',
+              table: 'stageRecords',
+              record: {
+                batchId: b.id,
+                stage: b.currentStage,
+                inputQty: item.qty,
+                outputQty: item.qty,
+                lossQty: 0,
+                vendorId: jwVendorId,
+                movedTo: destStage,
+                movedFrom: b.currentStage,
+                date: dateStr,
+                recordedBy: session?.userId || 'unknown',
+                notes: `Dispatched via Job Work DC ${dcNo}`
+              }
             });
 
-            await DB.Batches.updateAsync(b.id, {
-              currentStage: destStage,
-              vendorId: jwVendorId,
-              remainingQty: item.qty
+            batchOps.push({
+              type: 'update',
+              table: 'batches',
+              id: b.id,
+              changes: {
+                currentStage: destStage,
+                vendorId: jwVendorId,
+                remainingQty: item.qty
+              }
             });
           } else {
-            await DB.Batches.updateAsync(b.id, {
-              vendorId: jwVendorId,
-              remainingQty: item.qty
+            batchOps.push({
+              type: 'update',
+              table: 'batches',
+              id: b.id,
+              changes: {
+                vendorId: jwVendorId,
+                remainingQty: item.qty
+              }
             });
           }
         }
       }
 
-      // Save DC record
-      const newDC = await DB.DeliveryChallans.insertAsync({
-        dcNo,
-        type: 'jobwork',
-        purpose: 'Job Work',
-        vendorId: jwVendorId || '',
-        vendorName: vendor.name || '',
-        department: vendor.department || '',
-        batches: jwItems.map(item => ({
-          batchId: item.batch.id || '',
-          batchNo: item.batch.batchNo || '',
-          partNo: item.batch.partNo || '',
-          jmrefNo: item.batch.jmrefNo || '',
-          qty: Number(item.qty || 0),
-          sourceStage: item.batch.currentStage || ''
-        })),
-        totalQty: jwItems.reduce((s,i) => s + Number(i.qty || 0), 0),
-        createdAt: new Date().toISOString(),
-        createdBy: session?.userId || 'unknown'
+      const newDcId = DB.genId();
+      batchOps.push({
+        type: 'insert',
+        table: 'deliveryChallans',
+        id: newDcId,
+        record: {
+          dcNo,
+          type: 'jobwork',
+          purpose: 'Job Work',
+          vendorId: jwVendorId || '',
+          vendorName: vendor.name || '',
+          department: vendor.department || '',
+          batches: jwItems.map(item => ({
+            batchId: item.batch.id || '',
+            batchNo: item.batch.batchNo || '',
+            partNo: item.batch.partNo || '',
+            jmrefNo: item.batch.jmrefNo || '',
+            qty: Number(item.qty || 0),
+            sourceStage: item.batch.currentStage || ''
+          })),
+          totalQty: jwItems.reduce((s,i) => s + Number(i.qty || 0), 0),
+          createdAt: new Date().toISOString(),
+          createdBy: session?.userId || 'unknown'
+        }
       });
+
+      await DB.commitBatchAsync(batchOps);
 
       document.getElementById('jw-confirm-modal')?.classList.add('hidden');
       showToast(`Job Work Delivery Challan ${dcNo} created successfully`, 'success');
@@ -734,7 +756,7 @@ const DeliveryChallanModule = (() => {
       jwActiveTab = 'history';
       render('jobwork');
 
-      showPrintModal(newDC.id, dcNo);
+      showPrintModal(newDcId, dcNo);
     } catch (err) {
       console.error("Save Job Work DC error:", err);
       showToast(`Failed to generate Delivery Challan: ${err.message}`, 'error');

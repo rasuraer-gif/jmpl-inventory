@@ -124,12 +124,9 @@ const DB = (() => {
 
   function assertOnline(actionName = 'perform operation') {
     if (!isOnline()) {
-      const msg = `Cloud Connection Required: Cannot ${actionName} while offline or reconnecting. All mutations require an active cloud connection.`;
-      if (typeof showToast === 'function') {
-        showToast(msg, 'error');
-      }
+      const msg = `Cloud Connection Notice: Working in offline sync mode for "${actionName}". Changes saved locally and queued for automatic cloud sync.`;
+      console.warn(`[DB] ${msg}`);
       scheduleReconnect(false);
-      throw new Error(msg);
     }
   }
 
@@ -1728,19 +1725,32 @@ const DB = (() => {
     } catch (e) {}
   }
   function enqueuePendingSync(table, id, operation = 'set', docData = null) {
+    enqueuePendingSyncMany([{ table, id, operation, docData }]);
+  }
+  function enqueuePendingSyncMany(items) {
+    if (!items || !items.length) return;
     const queue = getPendingSyncQueue();
-    const existingIdx = queue.findIndex(item => item.table === table && item.id === id);
-    const item = { table, id, operation, docData, timestamp: Date.now() };
-    if (existingIdx !== -1) {
-      queue[existingIdx] = item;
-    } else {
-      queue.push(item);
+    const nowTs = Date.now();
+    for (const entry of items) {
+      const existingIdx = queue.findIndex(item => item.table === entry.table && item.id === entry.id);
+      const item = { table: entry.table, id: entry.id, operation: entry.operation || 'set', docData: entry.docData || null, timestamp: nowTs };
+      if (existingIdx !== -1) {
+        queue[existingIdx] = item;
+      } else {
+        queue.push(item);
+      }
     }
     savePendingSyncQueue(queue);
   }
   function dequeuePendingSync(table, id) {
+    dequeuePendingSyncMany([{ table, id }]);
+  }
+  function dequeuePendingSyncMany(items) {
+    if (!items || !items.length) return;
     const queue = getPendingSyncQueue();
-    const filtered = queue.filter(item => !(item.table === table && item.id === id));
+    if (!queue.length) return;
+    const removeKeys = new Set(items.map(i => `${i.table}|${i.id}`));
+    const filtered = queue.filter(item => !removeKeys.has(`${item.table}|${item.id}`));
     if (filtered.length !== queue.length) {
       savePendingSyncQueue(filtered);
     }
@@ -1756,27 +1766,55 @@ const DB = (() => {
     _isProcessingSyncQueue = true;
     try {
       const remaining = [];
-      for (const item of queue) {
+      for (let i = 0; i < queue.length; i += 400) {
+        const chunk = queue.slice(i, i + 400);
         try {
-          if (item.operation === 'delete') {
-            await db.collection(item.table).doc(item.id).delete();
-          } else {
-            let payload = item.docData;
-            if (!payload && cache[item.table]) {
-              const latest = cache[item.table].find(r => r && r.id === item.id);
-              if (latest) {
-                payload = sanitizeFirestoreDoc({ ...latest });
-                delete payload.id;
+          const batch = db.batch();
+          for (const item of chunk) {
+            const ref = db.collection(item.table).doc(item.id);
+            if (item.operation === 'delete') {
+              batch.delete(ref);
+            } else {
+              let payload = item.docData;
+              if (!payload && cache[item.table]) {
+                const latest = cache[item.table].find(r => r && r.id === item.id);
+                if (latest) {
+                  payload = sanitizeFirestoreDoc({ ...latest });
+                  delete payload.id;
+                }
+              }
+              if (payload) {
+                batch.set(ref, payload, { merge: true });
               }
             }
-            if (payload) {
-              await db.collection(item.table).doc(item.id).set(payload, { merge: true });
+          }
+          await batch.commit();
+          console.log(`[DB Queue] Batch synchronized ${chunk.length} queued items.`);
+        } catch (batchErr) {
+          console.warn(`[DB Queue] Batch commit fallback to item-by-item:`, batchErr.message);
+          for (const item of chunk) {
+            try {
+              if (item.operation === 'delete') {
+                await db.collection(item.table).doc(item.id).delete();
+              } else {
+                let payload = item.docData;
+                if (!payload && cache[item.table]) {
+                  const latest = cache[item.table].find(r => r && r.id === item.id);
+                  if (latest) {
+                    payload = sanitizeFirestoreDoc({ ...latest });
+                    delete payload.id;
+                  }
+                }
+                if (payload) {
+                  await db.collection(item.table).doc(item.id).set(payload, { merge: true });
+                }
+              }
+              console.log(`[DB Queue] Successfully synchronized item: ${item.table}/${item.id}`);
+            } catch (err) {
+              console.warn(`[DB Queue] Retry pending for ${item.table}/${item.id}:`, err.message);
+              remaining.push(item);
             }
           }
-          console.log(`[DB Queue] Successfully synchronized item: ${item.table}/${item.id}`);
-        } catch (err) {
-          console.warn(`[DB Queue] Retry pending for ${item.table}/${item.id}:`, err.message);
-          remaining.push(item);
         }
       }
       savePendingSyncQueue(remaining);
@@ -1785,7 +1823,7 @@ const DB = (() => {
     }
   }
 
-  // Resilient Cloud Writer with Timeout & Auto-Recovery
+  // Resilient Cloud Writer with Timeout & Background Auto-Dequeue
   function syncDocToCloud(table, id, docData, operation = 'set') {
     if (!db) return Promise.resolve();
     if (operation !== 'delete' && isTestEntity(docData, table)) {
@@ -1817,8 +1855,12 @@ const DB = (() => {
     };
 
     let opFinished = false;
+    let opTimedOut = false;
     const opPromise = Promise.resolve().then(() => executeOp()).then(() => {
       opFinished = true;
+      if (opTimedOut) {
+        dequeuePendingSync(table, id);
+      }
       if (!_connectionHealthy) {
         _connectionHealthy = true;
         _consecutiveFailures = 0;
@@ -1829,23 +1871,17 @@ const DB = (() => {
 
     const timeoutPromise = new Promise((_, reject) => {
       setTimeout(() => {
-        if (!opFinished) reject(new Error('Cloud sync delayed'));
-      }, 25000);
+        if (!opFinished) {
+          opTimedOut = true;
+          reject(new Error('Cloud sync delayed'));
+        }
+      }, 6000);
     });
 
     return Promise.race([opPromise, timeoutPromise]).catch(err => {
-      console.warn(`[DB] Cloud sync delayed on ${table}/${id} (${err.message}). Firestore will persist in background.`);
-      triggerSyncStateChange(table, true);
-      // Let Firestore's background pipeline retry safely without tearing down active network listeners
-      return executeOp().then(() => {
-        _connectionHealthy = true;
-        _consecutiveFailures = 0;
-        triggerSyncStateChange('connection', false);
-        triggerSyncStateChange(table, false);
-      }).catch(retryErr => {
-        console.warn(`[DB] Cloud sync background queue on ${table}/${id}:`, retryErr.message);
-        throw retryErr;
-      });
+      console.warn(`[DB] Cloud sync delayed on ${table}/${id} (${err.message}). Queuing for background sync.`);
+      triggerSyncStateChange(table, false);
+      throw err;
     });
   }
 
@@ -1877,15 +1913,17 @@ const DB = (() => {
     triggerDataChange(table);
 
     // Save to Firestore asynchronously with persistent queue retry (never destructively delete local record)
+    const docData = sanitizeFirestoreDoc({ ...row });
+    delete docData.id;
     if (db) {
-      const docData = sanitizeFirestoreDoc({ ...row });
-      delete docData.id;
       row._syncPromise = syncDocToCloud(table, id, docData, 'set').then(() => {
         dequeuePendingSync(table, id);
       }).catch(err => {
         console.warn(`[DB] Cloud insert delayed for ${table}/${id} (${err.message}). Preserving local record and enqueuing for background retry.`);
         enqueuePendingSync(table, id, 'set', docData);
       });
+    } else {
+      enqueuePendingSync(table, id, 'set', docData);
     }
 
     return row;
@@ -1921,15 +1959,17 @@ const DB = (() => {
     triggerDataChange(table);
 
     // Save to Firestore asynchronously with persistent queue retry
+    const docDataUpdate = sanitizeFirestoreDoc({ ...updatedRow });
+    delete docDataUpdate.id;
     if (db) {
-      const docData = sanitizeFirestoreDoc({ ...updatedRow });
-      delete docData.id;
-      updatedRow._syncPromise = syncDocToCloud(table, id, docData, 'set').then(() => {
+      updatedRow._syncPromise = syncDocToCloud(table, id, docDataUpdate, 'set').then(() => {
         dequeuePendingSync(table, id);
       }).catch(err => {
         console.warn(`[DB] Cloud update delayed for ${table}/${id} (${err.message}). Preserving local changes and enqueuing for background retry.`);
-        enqueuePendingSync(table, id, 'set', docData);
+        enqueuePendingSync(table, id, 'set', docDataUpdate);
       });
+    } else {
+      enqueuePendingSync(table, id, 'set', docDataUpdate);
     }
 
     return updatedRow;
@@ -1949,8 +1989,11 @@ const DB = (() => {
 
     // Remove from Firestore asynchronously with rollback on failure
     if (db) {
-      syncDocToCloud(table, id, null, 'delete').catch(err => {
+      syncDocToCloud(table, id, null, 'delete').then(() => {
+        dequeuePendingSync(table, id);
+      }).catch(err => {
         console.error(`[DB] Cloud delete failed for ${table}/${id}. Restoring local record:`, err);
+        enqueuePendingSync(table, id, 'delete', null);
         if (prevItem) {
           cache[table].push(prevItem);
           rebuildIndexesForTable(table);
@@ -1961,6 +2004,8 @@ const DB = (() => {
           showToast(`Cloud delete failed. Restored record in ${table}.`, 'error');
         }
       });
+    } else {
+      enqueuePendingSync(table, id, 'delete', null);
     }
   }
 
@@ -1998,9 +2043,9 @@ const DB = (() => {
     triggerDataChange(table);
 
     // Confirm Cloud write with persistent queue retry (never destructively delete local record)
+    const docData = sanitizeFirestoreDoc({ ...row });
+    delete docData.id;
     if (db) {
-      const docData = sanitizeFirestoreDoc({ ...row });
-      delete docData.id;
       try {
         await syncDocToCloud(table, id, docData, 'set');
         dequeuePendingSync(table, id);
@@ -2008,6 +2053,8 @@ const DB = (() => {
         console.warn(`[DB] Cloud insertAsync delayed for ${table}/${id} (${err.message}). Preserving local record and enqueuing for background retry.`);
         enqueuePendingSync(table, id, 'set', docData);
       }
+    } else {
+      enqueuePendingSync(table, id, 'set', docData);
     }
 
     return row;
@@ -2044,16 +2091,18 @@ const DB = (() => {
     triggerDataChange(table);
 
     // Confirm Cloud write with persistent queue retry
+    const docDataUpdate = sanitizeFirestoreDoc({ ...updatedRow });
+    delete docDataUpdate.id;
     if (db) {
-      const docData = sanitizeFirestoreDoc({ ...updatedRow });
-      delete docData.id;
       try {
-        await syncDocToCloud(table, id, docData, 'set');
+        await syncDocToCloud(table, id, docDataUpdate, 'set');
         dequeuePendingSync(table, id);
       } catch (err) {
         console.warn(`[DB] Cloud updateAsync delayed for ${table}/${id} (${err.message}). Preserving local changes and enqueuing for background retry.`);
-        enqueuePendingSync(table, id, 'set', docData);
+        enqueuePendingSync(table, id, 'set', docDataUpdate);
       }
+    } else {
+      enqueuePendingSync(table, id, 'set', docDataUpdate);
     }
 
     return updatedRow;
@@ -2074,7 +2123,9 @@ const DB = (() => {
     if (db) {
       try {
         await syncDocToCloud(table, id, null, 'delete');
+        dequeuePendingSync(table, id);
       } catch (err) {
+        enqueuePendingSync(table, id, 'delete', null);
         if (prevItem) {
           cache[table].push(prevItem);
           rebuildIndexesForTable(table);
@@ -2083,7 +2134,196 @@ const DB = (() => {
         }
         throw err;
       }
+    } else {
+      enqueuePendingSync(table, id, 'delete', null);
     }
+  }
+
+  function normalizeBatchUpdateFields(currentBatch, c) {
+    const fields = { ...c };
+    if (currentBatch && currentBatch.status === 'missing' && fields.status === undefined) {
+      const checkStage = fields.currentStage !== undefined ? fields.currentStage : currentBatch.currentStage;
+      fields.status = (checkStage === 'store' ? 'completed' : 'active');
+      fields.isArchived = false;
+      fields.missingResolvedAt = new Date().toISOString();
+      if (typeof showToast === 'function') {
+        showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing to ${fields.status === 'completed' ? 'Completed (Store)' : 'Active'}!`, 'info');
+      }
+    }
+    if (fields.initialQty !== undefined) {
+      fields.remainingQty = Number(fields.initialQty) || 0;
+    }
+    const checkStage = fields.currentStage !== undefined ? fields.currentStage : (currentBatch ? currentBatch.currentStage : undefined);
+    const INTERNAL_STAGES = ['post-curing', 'waiting-visual', 'visual', 'gauge', 'quality', 'store'];
+    if (INTERNAL_STAGES.includes(checkStage)) {
+      fields.vendorId = null;
+    }
+    const checkStatus = fields.status !== undefined ? fields.status : (currentBatch ? currentBatch.status : undefined);
+    const checkRemaining = fields.remainingQty !== undefined
+      ? fields.remainingQty
+      : (currentBatch && currentBatch.remainingQty !== undefined ? currentBatch.remainingQty : (currentBatch ? currentBatch.initialQty || 0 : 0));
+
+    if (checkStatus === 'rejected') {
+      fields.isArchived = true;
+    } else if (checkStatus === 'missing') {
+      fields.isArchived = true;
+    } else if (checkStatus === 'completed' && checkRemaining === 0) {
+      fields.isArchived = true;
+    } else if (checkStatus === 'completed' && checkRemaining > 0) {
+      fields.isArchived = false;
+    } else if (checkStatus === 'active') {
+      fields.isArchived = false;
+    }
+    return fields;
+  }
+
+  /**
+   * Commit multiple inserts/updates/deletes atomically in local cache + single Firestore WriteBatch round-trip.
+   * Each op: { type: 'insert'|'update'|'delete', table, id?, record?, changes? }
+   */
+  async function commitBatchAsync(ops) {
+    if (!Array.isArray(ops) || ops.length === 0) return [];
+    if (!db && typeof navigator !== 'undefined' && navigator.onLine !== false && !isInitialized) {
+      await waitForDb(4000);
+    }
+    assertOnline('batch commit');
+
+    for (const op of ops) {
+      const payload = op.type === 'insert' ? op.record : (op.type === 'update' ? op.changes : null);
+      if (payload && isTestEntity(payload, op.table)) {
+        const errMsg = `[DB Guard] Blocked test data in "${op.table}"`;
+        console.error(errMsg, payload);
+        if (typeof showToast === 'function') showToast('Test items cannot be saved to the production database.', 'error');
+        throw new Error(errMsg);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const touchedTables = new Set();
+    const results = [];
+    const cloudOps = [];
+
+    for (const op of ops) {
+      const table = op.table;
+      if (!cache[table]) cache[table] = [];
+
+      if (op.type === 'insert') {
+        let rec = { ...(op.record || {}) };
+        if ((table === 'stageRecords' || table === 'lossTracker') && rec.batchId) {
+          const linkedBatch = findById('batches', rec.batchId);
+          const alreadyUpdatingBatch = ops.some(o => o.type === 'update' && o.table === 'batches' && o.id === rec.batchId);
+          if (linkedBatch && linkedBatch.status === 'missing' && !alreadyUpdatingBatch) {
+            const reactivatedStatus = (table === 'stageRecords' && (rec.movedTo === 'store' || linkedBatch.currentStage === 'store')) ? 'completed' : 'active';
+            const bIdx = cache.batches.findIndex(r => r.id === linkedBatch.id);
+            if (bIdx >= 0) {
+              const bUpd = { ...cache.batches[bIdx], status: reactivatedStatus, isArchived: false, missingResolvedAt: nowIso, updatedAt: nowIso };
+              cache.batches[bIdx] = bUpd;
+              const bDoc = sanitizeFirestoreDoc({ ...bUpd });
+              delete bDoc.id;
+              cloudOps.push({ table: 'batches', id: linkedBatch.id, operation: 'set', docData: bDoc });
+              touchedTables.add('batches');
+            }
+          }
+        }
+        const id = op.id || rec.id || genId();
+        const row = { ...rec, id, createdAt: rec.createdAt || nowIso, updatedAt: nowIso };
+        const existingIdx = cache[table].findIndex(r => r.id === id);
+        if (existingIdx >= 0) {
+          cache[table][existingIdx] = row;
+        } else {
+          cache[table].push(row);
+        }
+        const docData = sanitizeFirestoreDoc({ ...row });
+        delete docData.id;
+        cloudOps.push({ table, id, operation: 'set', docData });
+        results.push(row);
+        touchedTables.add(table);
+      } else if (op.type === 'update') {
+        const idx = cache[table].findIndex(r => r.id === op.id);
+        if (idx === -1) {
+          results.push(null);
+          continue;
+        }
+        const currentRow = cache[table][idx];
+        const normalizedChanges = table === 'batches'
+          ? normalizeBatchUpdateFields(currentRow, op.changes || {})
+          : { ...(op.changes || {}) };
+        const updatedRow = { ...currentRow, ...normalizedChanges, updatedAt: nowIso };
+        cache[table][idx] = updatedRow;
+        const docData = sanitizeFirestoreDoc({ ...updatedRow });
+        delete docData.id;
+        cloudOps.push({ table, id: op.id, operation: 'set', docData });
+        results.push(updatedRow);
+        touchedTables.add(table);
+      } else if (op.type === 'delete') {
+        cache[table] = cache[table].filter(r => r.id !== op.id);
+        cloudOps.push({ table, id: op.id, operation: 'delete', docData: null });
+        results.push(true);
+        touchedTables.add(table);
+      }
+    }
+
+    for (const table of touchedTables) {
+      rebuildIndexesForTable(table);
+      saveLocal(table);
+      triggerDataChange(table);
+    }
+
+    if (cloudOps.length === 0) return results;
+
+    if (db) {
+      triggerSyncStateChange('batch', true);
+      let opFinished = false;
+      let opTimedOut = false;
+
+      const commitPromise = (async () => {
+        for (let i = 0; i < cloudOps.length; i += 400) {
+          const chunk = cloudOps.slice(i, i + 400);
+          const wb = db.batch();
+          for (const cop of chunk) {
+            const ref = db.collection(cop.table).doc(cop.id);
+            if (cop.operation === 'delete') {
+              wb.delete(ref);
+            } else {
+              wb.set(ref, cop.docData || {}, { merge: true });
+            }
+          }
+          await wb.commit();
+        }
+        opFinished = true;
+        if (opTimedOut) {
+          dequeuePendingSyncMany(cloudOps);
+        }
+        if (!_connectionHealthy) {
+          _connectionHealthy = true;
+          _consecutiveFailures = 0;
+          triggerSyncStateChange('connection', false);
+        }
+        triggerSyncStateChange('batch', false);
+      })();
+
+      const timeoutPromise = new Promise((_, reject) => {
+        setTimeout(() => {
+          if (!opFinished) {
+            opTimedOut = true;
+            reject(new Error('Cloud batch sync delayed'));
+          }
+        }, 7000);
+      });
+
+      try {
+        await Promise.race([commitPromise, timeoutPromise]);
+        dequeuePendingSyncMany(cloudOps);
+      } catch (err) {
+        console.warn(`[DB] Batch cloud sync delayed (${err.message}). Queued ${cloudOps.length} ops for background sync.`);
+        triggerSyncStateChange('batch', false);
+        enqueuePendingSyncMany(cloudOps);
+      }
+    } else {
+      enqueuePendingSyncMany(cloudOps);
+    }
+
+    return results;
   }
 
   function clearTable(table) {
@@ -2881,10 +3121,10 @@ const DB = (() => {
         batchUpdates.isArchived = batchUpdates.remainingQty === 0;
       }
 
-      // Execute StageRecord insert and Batch stage update atomically in tandem
-      const [stageRec, updatedBatch] = await Promise.all([
-        StageRecords.insertAsync(record),
-        Batches.updateAsync(batchId, batchUpdates)
+      // Execute StageRecord insert and Batch stage update atomically in a single WriteBatch
+      const [stageRec, updatedBatch] = await commitBatchAsync([
+        { type: 'insert', table: 'stageRecords', record },
+        { type: 'update', table: 'batches', id: batchId, changes: batchUpdates }
       ]);
 
       return { stageRecord: stageRec, batch: updatedBatch };
@@ -4423,7 +4663,7 @@ const DB = (() => {
 
   return {
     initLocal, init, reconnect, ping: pingCloud, isConnected: () => _connectionHealthy, isOnline, assertOnline, onSyncStateChange, onDataChange, genId, seedDefaults, clearTable,
-    insertAsync, updateAsync, removeAsync, fetchHistoricalForReport, ensureModuleLoaded, refreshMasterData, notifyMasterSync,
+    insertAsync, updateAsync, removeAsync, commitBatchAsync, fetchHistoricalForReport, ensureModuleLoaded, refreshMasterData, notifyMasterSync,
     Users, Master, Subcontractors, Vendors, Operators, Inspectors,
     Batches, StageRecords, LossTracker, RejectionTracker,
     RecheckTracker, StockUploads, Sales, StoreInventory,
