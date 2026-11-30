@@ -700,6 +700,8 @@ const DeliveryChallanModule = (() => {
               type: 'update',
               table: 'batches',
               id: b.id,
+              expectedStage: b.currentStage,
+              expectedStatus: b.status || 'active',
               changes: {
                 currentStage: destStage,
                 vendorId: jwVendorId,
@@ -711,6 +713,8 @@ const DeliveryChallanModule = (() => {
               type: 'update',
               table: 'batches',
               id: b.id,
+              expectedStage: b.currentStage,
+              expectedStatus: b.status || 'active',
               changes: {
                 vendorId: jwVendorId,
                 remainingQty: item.qty

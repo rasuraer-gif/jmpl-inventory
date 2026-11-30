@@ -1044,13 +1044,28 @@ const App = (() => {
       }
     }
 
-    // Trigger on-demand background fetch for module-specific data if not yet loaded
+    // Trigger on-demand background fetch for module-specific data (force refresh for tasks so updates always show)
     if (typeof DB !== 'undefined' && typeof DB.ensureModuleLoaded === 'function') {
-      DB.ensureModuleLoaded(moduleId).then(() => {
+      const forceModuleSync = (moduleId === 'task-tracking');
+      DB.ensureModuleLoaded(moduleId, forceModuleSync).then(() => {
         if (moduleId === 'stock-audit' && currentModule === 'stock-audit' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.render === 'function') {
           StockAuditModule.render();
+        } else if (moduleId === 'task-tracking' && currentModule === 'task-tracking' && typeof TaskTrackingModule !== 'undefined' && typeof TaskTrackingModule.render === 'function') {
+          const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
+          if (!activeModal) TaskTrackingModule.render();
         }
       }).catch(console.warn);
+    }
+
+    // Refresh any remote batch/stage changes via lightweight delta sync on navigation
+    const BATCH_SYNC_MODULES = new Set([
+      'dashboard', 'production', 'cryogenic', 'deflashing', 'waiting-trimming',
+      'trimming', 'post-curing', 'waiting-visual', 'visual', 'visual-loss-reprocess',
+      'gauge', 'quality', 'store', 'quick-movement', 'delivery-challan',
+      'dc-jobwork', 'stock', 'stock-audit', 'daily-analysis', 'admin', 'reports'
+    ]);
+    if (typeof DB !== 'undefined' && typeof DB.syncBatchesDeltaAsync === 'function' && (BATCH_SYNC_MODULES.has(moduleId) || moduleId.startsWith('report'))) {
+      DB.syncBatchesDeltaAsync(false).catch(() => {});
     }
 
     // If navigating to delivery-challan or its branches, expand the DC branch menu
@@ -1175,38 +1190,50 @@ const App = (() => {
         if (dataChangeTimer) clearTimeout(dataChangeTimer);
         dataChangeTimer = setTimeout(() => {
           const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
-          const activeInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA' || document.activeElement.tagName === 'SELECT');
+          const activeEl = document.activeElement;
+          const activeInput = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
 
           if (currentModule === 'dashboard') {
             if (!activeModal && typeof renderDashboard === 'function') {
               renderDashboard();
             }
-          } else if (!activeModal && !activeInput && typeof MODULE_MAP[currentModule] === 'function') {
+          } else if (currentModule === 'admin') {
+            if (!activeModal && typeof AdminModule !== 'undefined' && typeof AdminModule.refreshBatchTable === 'function') {
+              AdminModule.refreshBatchTable();
+            }
+          } else if (!activeModal && typeof MODULE_MAP[currentModule] === 'function') {
+            // Preserve focused search/filter input state so updates never stall or drop silently
+            const savedFocus = activeInput && activeEl.id ? {
+              id: activeEl.id,
+              val: activeEl.value,
+              selStart: activeEl.selectionStart,
+              selEnd: activeEl.selectionEnd
+            } : null;
             try {
               MODULE_MAP[currentModule]();
               if (typeof applyBatchTagsToContainer === 'function') {
                 applyBatchTagsToContainer(document.getElementById('content'));
               }
+              if (savedFocus) {
+                const restored = document.getElementById(savedFocus.id);
+                if (restored) {
+                  restored.focus();
+                  if (restored.tagName === 'INPUT' && restored.value !== savedFocus.val) {
+                    restored.value = savedFocus.val;
+                    restored.dispatchEvent(new Event('input', { bubbles: true }));
+                  }
+                  try {
+                    if (typeof savedFocus.selStart === 'number') {
+                      restored.setSelectionRange(savedFocus.selStart, savedFocus.selEnd);
+                    }
+                  } catch (_) {}
+                }
+              }
             } catch (e) {
               console.warn('Realtime sync module render warning:', e);
             }
-          } else if (!activeModal && activeInput) {
-            // User is currently typing in an input (e.g. search filter): wait until blur/debounce before re-render
-            if (dataChangeTimer) clearTimeout(dataChangeTimer);
-            dataChangeTimer = setTimeout(() => {
-              const stillModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
-              const stillInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA' || document.activeElement.tagName === 'SELECT');
-              if (!stillModal && !stillInput && typeof MODULE_MAP[currentModule] === 'function') {
-                try {
-                  MODULE_MAP[currentModule]();
-                  if (typeof applyBatchTagsToContainer === 'function') {
-                    applyBatchTagsToContainer(document.getElementById('content'));
-                  }
-                } catch (e) {}
-              }
-            }, 1500);
           }
-        }, 250);
+        }, 180);
       } else if (table === 'deliveryChallans' && currentModule === 'delivery-challan') {
         if (typeof DeliveryChallanModule !== 'undefined' && typeof DeliveryChallanModule.render === 'function') {
           DeliveryChallanModule.render();
@@ -1222,6 +1249,11 @@ const App = (() => {
       } else if (table === 'auditSessions' && currentModule === 'stock-audit') {
         if (typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.render === 'function') {
           StockAuditModule.render();
+        }
+      } else if (table === 'tasks' && currentModule === 'task-tracking') {
+        const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
+        if (!activeModal && typeof TaskTrackingModule !== 'undefined' && typeof TaskTrackingModule.render === 'function') {
+          TaskTrackingModule.render();
         }
       }
     });
@@ -1256,7 +1288,11 @@ const App = (() => {
 
     // Connect to cloud in background without blocking UI render
     if (typeof DB !== 'undefined' && typeof DB.init === 'function') {
-      DB.init().catch(e => console.error("Database initialization failed:", e));
+      DB.init().then(() => {
+        if (currentModule && typeof DB.ensureModuleLoaded === 'function') {
+          DB.ensureModuleLoaded(currentModule).catch(() => {});
+        }
+      }).catch(e => console.error("Database initialization failed:", e));
     }
 
     // Preload heavy XLSX library in idle background without blocking UI render
@@ -1402,29 +1438,20 @@ const App = (() => {
   }
 
   function applyBatchTagsToContainer(rootNode) {
-    if (!rootNode || typeof DB === 'undefined' || !DB.Batches) return;
-    const batches = DB.Batches.all();
-    if (!batches || !batches.length) return;
-
-    const batchMap = new Map();
-    batches.forEach(b => {
-      if (b.batchNo) {
-        batchMap.set(b.batchNo.trim(), b.internalBatchNo || null);
-      }
-    });
-
-    if (!batchMap.size) return;
-
+    if (!rootNode || typeof DB === 'undefined' || !DB.Batches || typeof DB.Batches.find !== 'function') return;
     const tdElements = rootNode.querySelectorAll ? rootNode.querySelectorAll('td, .batch-cell') : [];
-    tdElements.forEach(td => {
-      if (td.querySelector('.clickable-batch') || td.querySelector('button, input, select, textarea')) return;
-      const text = td.textContent.trim();
-      if (batchMap.has(text)) {
-        const ib = batchMap.get(text);
+    for (let i = 0; i < tdElements.length; i++) {
+      const td = tdElements[i];
+      if (td.firstElementChild && (td.querySelector('.clickable-batch') || td.querySelector('button, input, select, textarea'))) continue;
+      const text = td.textContent ? td.textContent.trim() : '';
+      if (text.length < 4 || text.length > 50 || text.indexOf('-') === -1) continue;
+      const b = DB.Batches.find(text);
+      if (b && b.batchNo && b.batchNo.trim() === text) {
+        const ib = b.internalBatchNo || null;
         const ibText = ib ? ` <span style="font-size:10.5px;color:var(--accent-teal);font-weight:600;">(IB: ${ib})</span>` : '';
         td.innerHTML = `<span class="clickable-batch font-semibold text-blue" style="cursor:pointer;text-decoration:underline;" onclick="event.stopPropagation(); App.showBatchGenealogy('${text}')" title="Click to view Batch Genealogy & Details">${text}</span>${ibText}`;
       }
-    });
+    }
   }
 
   let pendingSyncCollections = new Set();

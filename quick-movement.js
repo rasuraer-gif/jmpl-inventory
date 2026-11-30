@@ -496,6 +496,8 @@ const QuickMovementModule = (() => {
           type: 'update',
           table: 'batches',
           id: b.id,
+          expectedStage: b.currentStage,
+          expectedStatus: b.status || 'active',
           changes: {
             status: 'completed',
             currentStage: 'store',
@@ -509,6 +511,8 @@ const QuickMovementModule = (() => {
           type: 'update',
           table: 'batches',
           id: b.id,
+          expectedStage: b.currentStage,
+          expectedStatus: b.status || 'active',
           changes: {
             currentStage: _nextStage,
             vendorId: vendorId || b.vendorId || ''

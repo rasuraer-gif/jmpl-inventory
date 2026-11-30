@@ -378,7 +378,7 @@ const PostCuringModule = (() => {
     }
   }
 
-  function process() {
+  async function process() {
     try {
       const batchId = document.getElementById('pc-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -432,61 +432,85 @@ const PostCuringModule = (() => {
       
 
       const remainingQty = Math.max(0, (_activeBatch.initialQty || 0) - totalDeducted);
+      const subBatchId = DB.genId();
 
-      DB.Batches.update(_activeBatch.id, {
-        initialQty: remainingQty,
-        status: remainingQty === 0 ? 'completed' : 'active',
-        completedAt: remainingQty === 0 ? new Date().toISOString() : null
-      });
+      const splitOps = [
+        {
+          type: 'update',
+          table: 'batches',
+          id: _activeBatch.id,
+          expectedStage: 'post-curing',
+          expectedStatus: 'active',
+          changes: {
+            initialQty: remainingQty,
+            status: remainingQty === 0 ? 'completed' : 'active',
+            completedAt: remainingQty === 0 ? new Date().toISOString() : null
+          }
+        },
+        {
+          type: 'insert',
+          table: 'batches',
+          id: subBatchId,
+          checkCloudDuplicate: true,
+          record: {
+            batchNo: subBatchNo,
+            partId: _activeBatch.partId,
+            partNo: _activeBatch.partNo,
+            jmrefNo: _activeBatch.jmrefNo,
+            description: _activeBatch.description,
+            currentStage: 'waiting-visual',
+            status: 'active',
+            initialQty: outputQty,
+            trNo,
+            shift,
+            productionType: typeVal,
+            pressNo,
+            productionDate: dateVal,
+            createdAt: new Date().toISOString(),
+            notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
+          }
+        },
+        {
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId: subBatchId,
+            stage: 'post-curing',
+            inputQty: totalDeducted,
+            outputQty: outputQty,
+            lossQty: lossQty,
+            movedTo: 'waiting-visual',
+            movedFrom: 'post-curing',
+            date: dateStr,
+            recordedBy: session?.userId,
+            notes: notes
+          }
+        }
+      ];
 
-      const subBatch = DB.Batches.insert({
-        batchNo: subBatchNo,
-        partId: _activeBatch.partId,
-        partNo: _activeBatch.partNo,
-        jmrefNo: _activeBatch.jmrefNo,
-        description: _activeBatch.description,
-        currentStage: 'waiting-visual',
-        status: 'active',
-        initialQty: outputQty,
-        trNo,
-        shift,
-        productionType: typeVal,
-        pressNo,
-        productionDate: dateVal,
-        createdAt: new Date().toISOString(),
-        notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
-      });
+      if (lossQty > 0) {
+        splitOps.push({
+          type: 'insert',
+          table: 'lossTracker',
+          record: {
+            batchId: subBatchId,
+            stage: 'post-curing',
+            lossQty,
+            date: dateStr,
+            jmrefNo: _activeBatch.jmrefNo,
+            partNo: _activeBatch.partNo
+          }
+        });
+      }
+
+      await DB.commitBatchAsync(splitOps);
 
       setTimeout(() => {
         const confirmPrint = confirm(`Would you like to print the label for the new sub-batch: ${subBatchNo}?`);
         if (confirmPrint) {
-          window.printBarcode(subBatch.id);
+          window.printBarcode(subBatchId);
         }
       }, 500);
-
-      DB.StageRecords.insert({
-        batchId: subBatch.id,
-        stage: 'post-curing',
-        inputQty: totalDeducted,
-        outputQty: outputQty,
-        lossQty: lossQty,
-        movedTo: 'waiting-visual',
-        movedFrom: 'post-curing',
-        date: dateStr,
-        recordedBy: session?.userId,
-        notes: notes
-      });
-
-      if (lossQty > 0) {
-        DB.LossTracker.insert({
-          batchId: subBatch.id,
-          stage: 'post-curing',
-          lossQty,
-          date: dateStr,
-          jmrefNo: _activeBatch.jmrefNo,
-          partNo: _activeBatch.partNo
-        });
-      }
 
       document.getElementById('pc-process-modal').classList.add('hidden');
       showToast('Sub-batch created and moved to Waiting for Visual inspection', 'success');
@@ -494,9 +518,12 @@ const PostCuringModule = (() => {
       return;
     }
 
-    DB.StageRecords.insert({ batchId, stage:'post-curing', inputQty:_pcInputQty, outputQty, lossQty, movedTo:'waiting-visual', movedFrom:'post-curing', date:dateStr, recordedBy:session&&session.userId, notes:notes });
-    if (lossQty > 0) DB.LossTracker.insert({ batchId, stage:'post-curing', lossQty, date:dateStr, jmrefNo:batch&&batch.jmrefNo, partNo:batch&&batch.partNo });
-    DB.Batches.update(batchId, { currentStage:'waiting-visual' });
+    const ops = [
+      { type: 'insert', table: 'stageRecords', record: { batchId, stage:'post-curing', inputQty:_pcInputQty, outputQty, lossQty, movedTo:'waiting-visual', movedFrom:'post-curing', date:dateStr, recordedBy:session&&session.userId, notes:notes } },
+      { type: 'update', table: 'batches', id: batchId, expectedStage: 'post-curing', expectedStatus: 'active', changes: { currentStage:'waiting-visual' } }
+    ];
+    if (lossQty > 0) ops.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'post-curing', lossQty, date:dateStr, jmrefNo:batch&&batch.jmrefNo, partNo:batch&&batch.partNo } });
+    await DB.commitBatchAsync(ops);
     document.getElementById('pc-process-modal').classList.add('hidden');
     showToast('Batch moved to Waiting for Visual inspection', 'success');
     App.navigate(App.current);
@@ -514,15 +541,22 @@ const PostCuringModule = (() => {
     document.getElementById('pc-reject-modal').classList.remove('hidden');
   }
 
-  function rejectBatch() {
-    const batchId = document.getElementById('pc-reject-id').value;
-    const reason = document.getElementById('pc-reject-reason').value.trim();
-    const session = Auth.getSession();
-    DB.RejectionTracker.insert({ batchId, stage:'post-curing', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session&&session.userId });
-    DB.Batches.update(batchId, { status:'rejected' });
-    document.getElementById('pc-reject-modal').classList.add('hidden');
-    showToast('Batch rejected', 'success');
-    render();
+  async function rejectBatch() {
+    try {
+      const batchId = document.getElementById('pc-reject-id').value;
+      const reason = document.getElementById('pc-reject-reason').value.trim();
+      const session = Auth.getSession();
+      await DB.commitBatchAsync([
+        { type: 'insert', table: 'rejectionTracker', record: { batchId, stage:'post-curing', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session&&session.userId } },
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'post-curing', expectedStatus: 'active', changes: { status:'rejected' } }
+      ]);
+      document.getElementById('pc-reject-modal').classList.add('hidden');
+      showToast('Batch rejected', 'success');
+      render();
+    } catch (err) {
+      console.error("Post curing reject error:", err);
+      showToast("Could not reject batch online: " + (err.message || err), "error");
+    }
   }
 
   let _filterTimer = null;

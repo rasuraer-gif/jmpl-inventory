@@ -2412,6 +2412,7 @@ const StockAuditModule = (() => {
       const records = DB.AuditRecords.bySession(session.id);
       const selectedRecords = records.filter(r => selectedRealignmentRecordIds.has(r.id));
       const todayStr = new Date().toISOString().slice(0, 10);
+      const realignOps = [];
       let updatedCount = 0;
 
       for (const r of selectedRecords) {
@@ -2423,9 +2424,10 @@ const StockAuditModule = (() => {
         const toStage = r.scannedStage;
         const transferQty = Number(r.countedQty || r.expectedQty || batch.currentQty || batch.initialQty || 0);
 
-        // 1. Insert StageRecord transfer entry for historical audit lineage
-        if (DB.StageRecords && DB.StageRecords.insert) {
-          DB.StageRecords.insert({
+        realignOps.push({
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
             batchId: batch.id,
             stage: fromStage,
             inputQty: transferQty,
@@ -2436,10 +2438,9 @@ const StockAuditModule = (() => {
             date: todayStr,
             recordedBy: approverName,
             notes: `Post-Audit Physical Realignment to ${STAGE_LABELS[toStage] || toStage}. Approved by Plant Head (${approverName} - ${approverRole}). Session: "${session.title}". ${notes}`
-          });
-        }
+          }
+        });
 
-        // 2. Update Batch record in Batches collection
         const batchUpdates = {
           currentStage: toStage,
           rackLocation: r.rackLocation || batch.rackLocation || ''
@@ -2453,17 +2454,30 @@ const StockAuditModule = (() => {
           batchUpdates.status = 'active';
         }
 
-        DB.Batches.update(batch.id, batchUpdates);
+        realignOps.push({
+          type: 'update',
+          table: 'batches',
+          id: batch.id,
+          changes: batchUpdates
+        });
 
-        // 3. Update AuditRecord to mark as realigned
-        DB.AuditRecords.update(r.id, {
-          stageRealigned: true,
-          realignedAt: new Date().toISOString(),
-          realignedBy: `${approverName} (${approverRole})`,
-          realignmentNotes: notes
+        realignOps.push({
+          type: 'update',
+          table: 'auditRecords',
+          id: r.id,
+          changes: {
+            stageRealigned: true,
+            realignedAt: new Date().toISOString(),
+            realignedBy: `${approverName} (${approverRole})`,
+            realignmentNotes: notes
+          }
         });
 
         updatedCount++;
+      }
+
+      if (realignOps.length > 0) {
+        await DB.commitBatchAsync(realignOps);
       }
 
       // 4. Log in AuditLogs
@@ -2541,11 +2555,16 @@ const StockAuditModule = (() => {
     // ── Missing Batch Floor Scan Reactivation ──
     if (matchedBatch.status === 'missing') {
       const reactivatedStatus = (defaultScannedStage === 'store' || matchedBatch.currentStage === 'store') ? 'completed' : 'active';
-      DB.Batches.update(matchedBatch.id, {
+      const reactivatePayload = {
         status: reactivatedStatus,
         isArchived: false,
         missingResolvedAt: new Date().toISOString()
-      });
+      };
+      if (typeof DB.Batches.updateAsync === 'function') {
+        DB.Batches.updateAsync(matchedBatch.id, reactivatePayload).catch(console.warn);
+      } else {
+        DB.Batches.update(matchedBatch.id, reactivatePayload);
+      }
       matchedBatch = DB.Batches.find(matchedBatch.id) || matchedBatch;
       showToast(`⚡ Missing Batch ${matchedBatch.batchNo} located & reactivated to ${reactivatedStatus === 'completed' ? 'Completed (Store)' : 'Active'} on floor scan!`, 'success', 5000);
     }
@@ -2829,11 +2848,16 @@ const StockAuditModule = (() => {
     const batch = DB.Batches.find(batchId);
     if (batch && batch.status === 'missing') {
       const reactivatedStatus = (scannedStage === 'store' || batch.currentStage === 'store') ? 'completed' : 'active';
-      DB.Batches.update(batch.id, {
+      const reactivatePayload = {
         status: reactivatedStatus,
         isArchived: false,
         missingResolvedAt: new Date().toISOString()
-      });
+      };
+      if (typeof DB.Batches.updateAsync === 'function') {
+        DB.Batches.updateAsync(batch.id, reactivatePayload).catch(console.warn);
+      } else {
+        DB.Batches.update(batch.id, reactivatePayload);
+      }
       showToast(`⚡ Missing Batch ${batch.batchNo} located & reactivated to ${reactivatedStatus === 'completed' ? 'Completed (Store)' : 'Active'}!`, 'info', 4000);
     }
     const ageConfig = getAuditProdAgeConfig();
@@ -2913,15 +2937,28 @@ const StockAuditModule = (() => {
     }
   }
 
-  function deleteRecord(recId) {
+  async function deleteRecord(recId) {
     if (!confirm('Are you sure you want to remove this verification record?')) return;
-    const session = getActiveSession();
-    DB.AuditRecords.remove(recId);
-    if (session) {
-      delete cachedExpectedBatchesBySession[session.id];
+    if (typeof DB !== 'undefined' && DB.isOnline && !DB.isOnline()) {
+      showToast('Cloud Connection Required: Cannot delete verification record while offline.', 'error');
+      return;
     }
-    showToast('Verification record removed', 'info');
-    render();
+    try {
+      const session = getActiveSession();
+      if (DB.AuditRecords.removeAsync) {
+        await DB.AuditRecords.removeAsync(recId);
+      } else {
+        DB.AuditRecords.remove(recId);
+      }
+      if (session) {
+        delete cachedExpectedBatchesBySession[session.id];
+      }
+      showToast('Verification record removed', 'info');
+      render();
+    } catch (err) {
+      console.error('Delete audit record error:', err);
+      showToast('Failed to delete verification record: ' + (err.message || err), 'error');
+    }
   }
 
   // ── Session Lifecycle Actions ──────────────────────────────
@@ -3166,19 +3203,47 @@ const StockAuditModule = (() => {
     render();
   }
 
-  function deleteSession(sessionId) {
+  async function deleteSession(sessionId) {
     if (!confirm('Are you sure you want to delete this entire audit session and its verification records?')) return;
-    const recs = DB.AuditRecords.bySession(sessionId);
-    recs.forEach(r => DB.AuditRecords.remove(r.id));
-    DB.AuditSessions.remove(sessionId);
-    delete cachedExpectedBatchesBySession[sessionId];
-    if (currentSessionId === sessionId) {
-      currentSessionId = null;
-      const userKey = getCurrentUserKey();
-      try { localStorage.removeItem(`jmpl_audit_active_session_${userKey}`); } catch (e) {}
+    if (typeof DB !== 'undefined' && DB.isOnline && !DB.isOnline()) {
+      showToast('Cloud Connection Required: Cannot delete audit session while offline.', 'error');
+      return;
     }
-    showToast('Audit session deleted', 'info');
-    render();
+
+    try {
+      if (DB.AuditRecords && typeof DB.AuditRecords.stopSessionListener === 'function') {
+        DB.AuditRecords.stopSessionListener();
+      }
+      const cloudIds = (DB.AuditRecords && typeof DB.AuditRecords.fetchSessionCloudIds === 'function')
+        ? await DB.AuditRecords.fetchSessionCloudIds(sessionId)
+        : [];
+      const localIds = (DB.AuditRecords.bySession(sessionId) || []).map(r => r.id);
+      const allRecIds = Array.from(new Set([...localIds, ...cloudIds]));
+
+      const ops = allRecIds.map(id => ({ type: 'delete', table: 'auditRecords', id }));
+      ops.push({ type: 'delete', table: 'auditSessions', id: sessionId });
+
+      if (typeof DB.commitBatchAsync === 'function') {
+        await DB.commitBatchAsync(ops);
+      } else {
+        for (const id of allRecIds) {
+          await DB.AuditRecords.removeAsync(id);
+        }
+        await DB.AuditSessions.removeAsync(sessionId);
+      }
+
+      delete cachedExpectedBatchesBySession[sessionId];
+      if (currentSessionId === sessionId) {
+        currentSessionId = null;
+        const userKey = getCurrentUserKey();
+        try { localStorage.removeItem(`jmpl_audit_active_session_${userKey}`); } catch (e) {}
+      }
+      showToast(`Audit session deleted (${allRecIds.length} verification record${allRecIds.length === 1 ? '' : 's'} cleaned up)`, 'info');
+      render();
+    } catch (err) {
+      console.error('Delete audit session error:', err);
+      showToast('Failed to delete audit session: ' + (err.message || err), 'error');
+    }
   }
 
   function switchSession(sessId) {

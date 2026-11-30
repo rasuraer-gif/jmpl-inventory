@@ -555,194 +555,250 @@ const StockModule = (() => {
     render();
   }
 
-  function confirmAdjustments() {
-    const currentJmref = uniqueJmrefs[currentJmrefIndex];
-    const currentItems = parsedAdjustments.filter(item => item.jmrefNo === currentJmref);
-    const toAdjust = currentItems.filter(item => item.selected);
+  async function confirmAdjustments() {
+    try {
+      const currentJmref = uniqueJmrefs[currentJmrefIndex];
+      const currentItems = parsedAdjustments.filter(item => item.jmrefNo === currentJmref);
+      const toAdjust = currentItems.filter(item => item.selected);
 
-    if (toAdjust.length > 0) {
-      const session = Auth.getSession();
-      const dateInput = document.getElementById('stock-bulk-date')?.value || new Date().toISOString().slice(0,10);
-      const timeISO = new Date().toISOString();
+      if (toAdjust.length > 0) {
+        const session = Auth.getSession();
+        const dateInput = document.getElementById('stock-bulk-date')?.value || new Date().toISOString().slice(0,10);
+        const timeISO = new Date().toISOString();
+        const adjOps = [];
 
-      toAdjust.forEach(item => {
-        const part = DB.Master.find(item.partId);
-        if (!part) return;
+        toAdjust.forEach(item => {
+          const part = DB.Master.find(item.partId);
+          if (!part) return;
 
-        const T = item.uploadedQty;
-        const curr = item.actualQty;
-        const diff = T - curr;
+          const T = item.uploadedQty;
+          const curr = item.actualQty;
+          const diff = T - curr;
 
-        if (diff === 0) return;
+          if (diff === 0) return;
 
-        // Generate unique batch number: [JMREF No]-REC-[YYMMDD]-[HHMM]
-        const now = new Date();
-        const yy = String(now.getFullYear()).slice(-2);
-        const mm = String(now.getMonth() + 1).padStart(2, '0');
-        const dd = String(now.getDate()).padStart(2, '0');
-        const hh = String(now.getHours()).padStart(2, '0');
-        const min = String(now.getMinutes()).padStart(2, '0');
-        const batchNoBase = `${item.jmrefNo}-REC-${yy}${mm}${dd}-${hh}${min}`;
+          // Generate unique batch number: [JMREF No]-REC-[YYMMDD]-[HHMM]
+          const now = new Date();
+          const yy = String(now.getFullYear()).slice(-2);
+          const mm = String(now.getMonth() + 1).padStart(2, '0');
+          const dd = String(now.getDate()).padStart(2, '0');
+          const hh = String(now.getHours()).padStart(2, '0');
+          const min = String(now.getMinutes()).padStart(2, '0');
+          const batchNoBase = `${item.jmrefNo}-REC-${yy}${mm}${dd}-${hh}${min}`;
 
-        let batchNo = batchNoBase;
-        let counter = 1;
-        while (DB.Batches.all().some(b => b.batchNo === batchNo)) {
-          batchNo = `${batchNoBase}-${counter}`;
-          counter++;
-        }
-
-        let createdBatchDbId = null;
-        let createdBatchNo = '';
-
-        if (item.stage === 'store') {
-          // STORE STOCK ADJUSTMENT
-          if (diff > 0) {
-            const adjBatch = DB.Batches.insert({
-              batchNo,
-              partId: item.partId,
-              partNo: part.partNo,
-              jmrefNo: part.jmrefNo,
-              description: part.description,
-              currentStage: 'store',
-              status: 'completed',
-              initialQty: diff,
-              completedAt: timeISO,
-              createdAt: timeISO,
-              notes: 'Stock Reconciliation Increase'
-            });
-            createdBatchDbId = adjBatch.id;
-            createdBatchNo = batchNo;
-            DB.StageRecords.insert({
-              batchId: adjBatch.id,
-              stage: 'store',
-              inputQty: diff,
-              outputQty: 0,
-              lossQty: 0,
-              movedFrom: 'quality',
-              date: dateInput,
-              recordedBy: session && session.userId,
-              notes: 'Stock Reconciliation Adjustment'
-            });
-          } else {
-            DB.Sales.insert({
-              jmrefNo: part.jmrefNo,
-              qty: Math.abs(diff),
-              saleDate: dateInput,
-              notes: 'Stock Reconciliation Decrease Adjustment'
-            });
+          let batchNo = batchNoBase;
+          let counter = 1;
+          while (DB.Batches.all().some(b => b.batchNo === batchNo)) {
+            batchNo = `${batchNoBase}-${counter}`;
+            counter++;
           }
-        } else {
-          // WIP STAGE ADJUSTMENT
-          const activeBatches = DB.Batches.all().filter(b => 
-            b.partId === item.partId && b.currentStage === item.stage && b.status === 'active'
-          );
 
-          if (T === 0) {
-            activeBatches.forEach(b => {
-              DB.Batches.update(b.id, {
-                status: 'completed',
-                currentStage: 'store',
-                initialQty: 0,
-                remainingQty: 0,
-                isArchived: true,
-                completedAt: timeISO,
-                notes: 'Closed via stock adjustment zeroing'
-              });
-              DB.StageRecords.insert({
-                batchId: b.id,
-                stage: item.stage,
-                inputQty: getActualStock(part.id, part.jmrefNo, item.stage),
-                outputQty: 0,
-                lossQty: 0,
-                movedTo: 'store',
-                movedFrom: item.stage,
-                date: dateInput,
-                recordedBy: session && session.userId,
-                notes: 'Zeroed via stock adjustment'
-              });
-              DB.StageRecords.insert({
-                batchId: b.id,
-                stage: 'store',
-                inputQty: 0,
-                outputQty: 0,
-                lossQty: 0,
-                movedFrom: item.stage,
-                date: dateInput,
-                recordedBy: session && session.userId,
-                notes: 'Zeroed via stock adjustment'
-              });
-            });
-          } else {
-            if (activeBatches.length > 0) {
-              let distributedSum = 0;
-              activeBatches.forEach((b, idx) => {
-                const incoming = DB.StageRecords.all().filter(r => r.movedTo === item.stage && r.batchId === b.id);
-                const bQty = incoming.length ? (incoming[incoming.length - 1].outputQty || 0) : (b.initialQty || 0);
+          let createdBatchDbId = null;
+          let createdBatchNo = '';
 
-                let newQty = 0;
-                if (idx === activeBatches.length - 1) {
-                  newQty = T - distributedSum;
-                } else {
-                  newQty = Math.round(bQty * (T / curr)) || 0;
-                  distributedSum += newQty;
+          if (item.stage === 'store') {
+            // STORE STOCK ADJUSTMENT
+            if (diff > 0) {
+              const adjId = DB.genId();
+              createdBatchDbId = adjId;
+              createdBatchNo = batchNo;
+              adjOps.push({
+                type: 'insert',
+                table: 'batches',
+                id: adjId,
+                checkCloudDuplicate: true,
+                record: {
+                  batchNo,
+                  partId: item.partId,
+                  partNo: part.partNo,
+                  jmrefNo: part.jmrefNo,
+                  description: part.description,
+                  currentStage: 'store',
+                  status: 'completed',
+                  initialQty: diff,
+                  completedAt: timeISO,
+                  createdAt: timeISO,
+                  notes: 'Stock Reconciliation Increase'
                 }
-
-                if (incoming.length > 0) {
-                  DB.StageRecords.update(incoming[incoming.length - 1].id, {
-                    outputQty: newQty
-                  });
-                } else {
-                  DB.Batches.update(b.id, {
-                    initialQty: newQty
-                  });
+              });
+              adjOps.push({
+                type: 'insert',
+                table: 'stageRecords',
+                record: {
+                  batchId: adjId,
+                  stage: 'store',
+                  inputQty: diff,
+                  outputQty: 0,
+                  lossQty: 0,
+                  movedFrom: 'quality',
+                  date: dateInput,
+                  recordedBy: session && session.userId,
+                  notes: 'Stock Reconciliation Adjustment'
                 }
               });
             } else {
-              const adjBatch = DB.Batches.insert({
-                batchNo,
-                partId: item.partId,
-                partNo: part.partNo,
-                jmrefNo: part.jmrefNo,
-                description: part.description,
-                currentStage: item.stage,
-                status: 'active',
-                initialQty: T,
-                createdAt: timeISO,
-                notes: 'Created via Stock Reconciliation Adjustment'
+              adjOps.push({
+                type: 'insert',
+                table: 'sales',
+                record: {
+                  jmrefNo: part.jmrefNo,
+                  qty: Math.abs(diff),
+                  saleDate: dateInput,
+                  notes: 'Stock Reconciliation Decrease Adjustment'
+                }
               });
-              createdBatchDbId = adjBatch.id;
-              createdBatchNo = batchNo;
+            }
+          } else {
+            // WIP STAGE ADJUSTMENT
+            const activeBatches = DB.Batches.all().filter(b =>
+              b.partId === item.partId && b.currentStage === item.stage && b.status === 'active'
+            );
+
+            if (T === 0) {
+              activeBatches.forEach(b => {
+                adjOps.push({
+                  type: 'update',
+                  table: 'batches',
+                  id: b.id,
+                  expectedStage: item.stage,
+                  expectedStatus: 'active',
+                  changes: {
+                    status: 'completed',
+                    currentStage: 'store',
+                    initialQty: 0,
+                    remainingQty: 0,
+                    isArchived: true,
+                    completedAt: timeISO,
+                    notes: 'Closed via stock adjustment zeroing'
+                  }
+                });
+                adjOps.push({
+                  type: 'insert',
+                  table: 'stageRecords',
+                  record: {
+                    batchId: b.id,
+                    stage: item.stage,
+                    inputQty: getActualStock(part.id, part.jmrefNo, item.stage),
+                    outputQty: 0,
+                    lossQty: 0,
+                    movedTo: 'store',
+                    movedFrom: item.stage,
+                    date: dateInput,
+                    recordedBy: session && session.userId,
+                    notes: 'Zeroed via stock adjustment'
+                  }
+                });
+                adjOps.push({
+                  type: 'insert',
+                  table: 'stageRecords',
+                  record: {
+                    batchId: b.id,
+                    stage: 'store',
+                    inputQty: 0,
+                    outputQty: 0,
+                    lossQty: 0,
+                    movedFrom: item.stage,
+                    date: dateInput,
+                    recordedBy: session && session.userId,
+                    notes: 'Zeroed via stock adjustment'
+                  }
+                });
+              });
+            } else {
+              if (activeBatches.length > 0) {
+                let distributedSum = 0;
+                activeBatches.forEach((b, idx) => {
+                  const incoming = DB.StageRecords.all().filter(r => r.movedTo === item.stage && r.batchId === b.id);
+                  const bQty = incoming.length ? (incoming[incoming.length - 1].outputQty || 0) : (b.initialQty || 0);
+
+                  let newQty = 0;
+                  if (idx === activeBatches.length - 1) {
+                    newQty = T - distributedSum;
+                  } else {
+                    newQty = Math.round(bQty * (T / curr)) || 0;
+                    distributedSum += newQty;
+                  }
+
+                  if (incoming.length > 0) {
+                    adjOps.push({
+                      type: 'update',
+                      table: 'stageRecords',
+                      id: incoming[incoming.length - 1].id,
+                      changes: { outputQty: newQty }
+                    });
+                  } else {
+                    adjOps.push({
+                      type: 'update',
+                      table: 'batches',
+                      id: b.id,
+                      changes: { initialQty: newQty }
+                    });
+                  }
+                });
+              } else {
+                const adjId = DB.genId();
+                createdBatchDbId = adjId;
+                createdBatchNo = batchNo;
+                adjOps.push({
+                  type: 'insert',
+                  table: 'batches',
+                  id: adjId,
+                  checkCloudDuplicate: true,
+                  record: {
+                    batchNo,
+                    partId: item.partId,
+                    partNo: part.partNo,
+                    jmrefNo: part.jmrefNo,
+                    description: part.description,
+                    currentStage: item.stage,
+                    status: 'active',
+                    initialQty: T,
+                    createdAt: timeISO,
+                    notes: 'Created via Stock Reconciliation Adjustment'
+                  }
+                });
+              }
             }
           }
-        }
 
-        // Log the action historically
-        DB.StockUploads.insert({
-          stage: item.stage,
-          partId: item.partId,
-          jmrefNo: item.jmrefNo,
-          qty: T,
-          uploadedAt: dateInput,
-          uploadedBy: session && session.userId,
-          notes: `Bulk Excel Adjustment Reconciliation (Was: ${curr}, Shift: ${diff > 0 ? '+' : ''}${diff})`,
-          batchNo: createdBatchNo || '',
-          batchDbId: createdBatchDbId || ''
+          adjOps.push({
+            type: 'insert',
+            table: 'stockUploads',
+            record: {
+              stage: item.stage,
+              partId: item.partId,
+              jmrefNo: item.jmrefNo,
+              qty: T,
+              uploadedAt: dateInput,
+              uploadedBy: session && session.userId,
+              notes: `Bulk Excel Adjustment Reconciliation (Was: ${curr}, Shift: ${diff > 0 ? '+' : ''}${diff})`,
+              batchNo: createdBatchNo || '',
+              batchDbId: createdBatchDbId || ''
+            }
+          });
         });
-      });
-      showToast(`Inventory updated for JMREF: ${currentJmref}`, 'success');
-    } else {
-      showToast(`No adjustments applied for JMREF: ${currentJmref}`, 'info');
-    }
 
-    currentJmrefIndex++;
+        if (adjOps.length > 0) {
+          await DB.commitBatchAsync(adjOps);
+        }
+        showToast(`Inventory updated for JMREF: ${currentJmref}`, 'success');
+      } else {
+        showToast(`No adjustments applied for JMREF: ${currentJmref}`, 'info');
+      }
 
-    if (currentJmrefIndex >= uniqueJmrefs.length) {
-      window.preventAutoRefresh = false;
-      showToast('All stock reconciliations complete!', 'success');
-      activeTab = 'bulk';
+      currentJmrefIndex++;
+
+      if (currentJmrefIndex >= uniqueJmrefs.length) {
+        window.preventAutoRefresh = false;
+        showToast('All stock reconciliations complete!', 'success');
+        activeTab = 'bulk';
+      }
+
+      render();
+    } catch (err) {
+      console.error("Stock adjustment error:", err);
+      showToast("Could not sync stock adjustment online: " + (err.message || err), "error");
     }
-    
-    render();
   }
 
   function upload() {

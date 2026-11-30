@@ -1657,7 +1657,7 @@ window.QuickMovementHandler = (() => {
     }
   },
 
-  submitStageMove: function() {
+  submitStageMove: async function() {
     const batchId = document.getElementById('qm-exec-batch-id')?.value;
     const nextStageKey = document.getElementById('qm-exec-next-stage')?.value;
     const vendorId = document.getElementById('qm-exec-vendor-id')?.value;
@@ -1704,74 +1704,88 @@ window.QuickMovementHandler = (() => {
       updateFields.remainingQty = outputQty;
     }
 
-    DB.Batches.update(batchId, updateFields);
-
     const stageNote = comments ? `${comments} (⚡ Quick Movement)` : `⚡ Quick Movement from ${STAGE_LABELS[fromStage] || fromStage} ➔ ${STAGE_LABELS[nextStageKey] || nextStageKey}`;
-
-    DB.StageRecords.insert({
-      batchId: batchId,
-      batchNo: batch.batchNo,
-      jmrefNo: batch.jmrefNo,
-      partNo: batch.partNo,
-      stage: fromStage,
-      movedFrom: fromStage,
-      movedTo: nextStageKey,
-      inputQty: inputQty,
-      outputQty: outputQty,
-      lossQty: lossQty,
-      lossPercent: lossPct,
-      vendorId: vendorId || '',
-      inspectorName: fromStage === 'visual' ? currentUserName : undefined,
-      recordedBy: currentUserId,
-      recordedByName: currentUserName,
-      userId: currentUserId,
-      userName: currentUserName,
-      notes: stageNote,
-      remarks: comments,
-      actionType: 'quick_movement',
-      date: today(),
-      createdAt: nowISO()
-    });
+    const qmOps = [
+      { type: 'update', table: 'batches', id: batchId, changes: updateFields },
+      {
+        type: 'insert',
+        table: 'stageRecords',
+        record: {
+          batchId: batchId,
+          batchNo: batch.batchNo,
+          jmrefNo: batch.jmrefNo,
+          partNo: batch.partNo,
+          stage: fromStage,
+          movedFrom: fromStage,
+          movedTo: nextStageKey,
+          inputQty: inputQty,
+          outputQty: outputQty,
+          lossQty: lossQty,
+          lossPercent: lossPct,
+          vendorId: vendorId || '',
+          inspectorName: fromStage === 'visual' ? currentUserName : undefined,
+          recordedBy: currentUserId,
+          recordedByName: currentUserName,
+          userId: currentUserId,
+          userName: currentUserName,
+          notes: stageNote,
+          remarks: comments,
+          actionType: 'quick_movement',
+          date: today(),
+          createdAt: nowISO()
+        }
+      }
+    ];
 
     if (nextStageKey === 'store') {
-      DB.StageRecords.insert({
-        batchId: batchId,
-        batchNo: batch.batchNo,
-        jmrefNo: batch.jmrefNo,
-        partNo: batch.partNo,
-        stage: 'store',
-        movedFrom: fromStage,
-        movedTo: 'store',
-        inputQty: outputQty,
-        outputQty: 0,
-        lossQty: 0,
-        recordedBy: currentUserId,
-        recordedByName: currentUserName,
-        userId: currentUserId,
-        userName: currentUserName,
-        notes: 'Received in Store via ⚡ Quick Movement',
-        actionType: 'quick_movement',
-        date: today(),
-        createdAt: nowISO()
+      qmOps.push({
+        type: 'insert',
+        table: 'stageRecords',
+        record: {
+          batchId: batchId,
+          batchNo: batch.batchNo,
+          jmrefNo: batch.jmrefNo,
+          partNo: batch.partNo,
+          stage: 'store',
+          movedFrom: fromStage,
+          movedTo: 'store',
+          inputQty: outputQty,
+          outputQty: 0,
+          lossQty: 0,
+          recordedBy: currentUserId,
+          recordedByName: currentUserName,
+          userId: currentUserId,
+          userName: currentUserName,
+          notes: 'Received in Store via ⚡ Quick Movement',
+          actionType: 'quick_movement',
+          date: today(),
+          createdAt: nowISO()
+        }
       });
     }
 
     if (lossQty > 0) {
-      DB.LossTracker.insert({
-        batchId: batchId,
-        batchNo: batch.batchNo,
-        jmrefNo: batch.jmrefNo,
-        stage: fromStage,
-        lossQty: lossQty,
-        lossPercent: lossPct,
-        reason: comments || 'Quick Move scrap loss',
-        recordedBy: currentUserId,
-        recordedByName: currentUserName,
-        userId: currentUserId,
-        date: today(),
-        createdAt: nowISO()
+      qmOps.push({
+        type: 'insert',
+        table: 'lossTracker',
+        record: {
+          batchId: batchId,
+          batchNo: batch.batchNo,
+          jmrefNo: batch.jmrefNo,
+          stage: fromStage,
+          lossQty: lossQty,
+          lossPercent: lossPct,
+          reason: comments || 'Quick Move scrap loss',
+          recordedBy: currentUserId,
+          recordedByName: currentUserName,
+          userId: currentUserId,
+          date: today(),
+          createdAt: nowISO()
+        }
       });
     }
+
+    await DB.commitBatchAsync(qmOps);
 
     showToast(`⚡ Batch ${batch.batchNo} moved from ${STAGE_LABELS[fromStage] || fromStage} ➔ ${STAGE_LABELS[nextStageKey] || nextStageKey}!`, 'success');
 

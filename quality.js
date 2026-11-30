@@ -25,16 +25,6 @@ const QualityModule = (() => {
     if (b.currentStage === 'store' || b.status === 'completed') return true;
     const recs = DB.StageRecords.byBatch(b.id);
     if (recs && recs.some(r => r.stage === 'store' || (r.stage === 'quality' && r.movedTo === 'store'))) {
-      try {
-        const storeRec = recs.find(r => r.stage === 'store') || recs.find(r => r.stage === 'quality' && r.movedTo === 'store');
-        const passedQty = storeRec ? (storeRec.outputQty || storeRec.inputQty || b.initialQty || 0) : (b.initialQty || 0);
-        DB.Batches.update(b.id, {
-          status: 'completed',
-          currentStage: 'store',
-          completedAt: storeRec && storeRec.date ? storeRec.date : (b.updatedAt || new Date().toISOString()),
-          remainingQty: passedQty
-        });
-      } catch(e) {}
       return true;
     }
     return false;
@@ -782,7 +772,7 @@ const QualityModule = (() => {
     document.getElementById('qf-pass-loss').value = Math.max(0, _passInputQty - out);
   }
 
-  function passBatch() {
+  async function passBatch() {
     try {
       const batchId = document.getElementById('qf-pass-batch-id').value;
       const checkBatch = DB.Batches.find(batchId);
@@ -834,60 +824,81 @@ const QualityModule = (() => {
         inspectorName
       };
 
-      DB.StageRecords.insert({
-        batchId,
-        stage: 'quality',
-        inputQty: _passInputQty,
-        outputQty,
-        lossQty,
-        movedTo: 'store',
-        movedFrom: 'quality',
-        date: dateStr,
-        recordedBy: session && session.userId,
-        recordedByName: inspectorName,
-        inspectorName,
-        notes: document.getElementById('qf-pass-notes').value,
-        qcParams,
-        id_d1: qcParams.id_d1,
-        csd_a: qcParams.csd_a,
-        csd_r: qcParams.csd_r,
-        profile: qcParams.profile,
-        profile_delta: qcParams.profile_delta,
-        shift_offset: qcParams.shift_offset,
-        flash_projection: qcParams.flash_projection,
-        visual_defect: qcParams.visual_defect
-      });
+      const passOps = [
+        {
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId,
+            stage: 'quality',
+            inputQty: _passInputQty,
+            outputQty,
+            lossQty,
+            movedTo: 'store',
+            movedFrom: 'quality',
+            date: dateStr,
+            recordedBy: session && session.userId,
+            recordedByName: inspectorName,
+            inspectorName,
+            notes: document.getElementById('qf-pass-notes').value,
+            qcParams,
+            id_d1: qcParams.id_d1,
+            csd_a: qcParams.csd_a,
+            csd_r: qcParams.csd_r,
+            profile: qcParams.profile,
+            profile_delta: qcParams.profile_delta,
+            shift_offset: qcParams.shift_offset,
+            flash_projection: qcParams.flash_projection,
+            visual_defect: qcParams.visual_defect
+          }
+        },
+        {
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId,
+            stage: 'store',
+            inputQty: outputQty,
+            outputQty: 0,
+            lossQty: 0,
+            movedFrom: 'quality',
+            date: dateStr,
+            recordedBy: session && session.userId,
+            recordedByName: inspectorName
+          }
+        },
+        {
+          type: 'update',
+          table: 'batches',
+          id: batchId,
+          expectedStage: 'quality',
+          expectedStatus: 'active',
+          changes: {
+            status: 'completed',
+            currentStage: 'store',
+            completedAt: nowStr,
+            remainingQty: outputQty,
+            qcParams
+          }
+        }
+      ];
 
       if (lossQty > 0) {
-        DB.LossTracker.insert({
-          batchId,
-          stage: 'quality',
-          lossQty,
-          date: dateStr,
-          jmrefNo: batch && batch.jmrefNo,
-          partNo: batch && batch.partNo
+        passOps.push({
+          type: 'insert',
+          table: 'lossTracker',
+          record: {
+            batchId,
+            stage: 'quality',
+            lossQty,
+            date: dateStr,
+            jmrefNo: batch && batch.jmrefNo,
+            partNo: batch && batch.partNo
+          }
         });
       }
 
-      DB.StageRecords.insert({
-        batchId,
-        stage: 'store',
-        inputQty: outputQty,
-        outputQty: 0,
-        lossQty: 0,
-        movedFrom: 'quality',
-        date: dateStr,
-        recordedBy: session && session.userId,
-        recordedByName: inspectorName
-      });
-
-      DB.Batches.update(batchId, {
-        status: 'completed',
-        currentStage: 'store',
-        completedAt: nowStr,
-        remainingQty: outputQty,
-        qcParams
-      });
+      await DB.commitBatchAsync(passOps);
 
       document.getElementById('qf-pass-modal').classList.add('hidden');
       showToast('Batch passed to Store! Quality Final inspection saved.', 'success');
@@ -907,24 +918,31 @@ const QualityModule = (() => {
     document.getElementById('qf-reject-modal').classList.remove('hidden');
   }
 
-  function rejectBatch() {
-    const batchId = document.getElementById('qf-reject-batch-id').value;
-    const checkBatch = DB.Batches.find(batchId);
-    if (!checkBatch || checkBatch.currentStage !== 'quality' || checkBatch.status !== 'active') {
-      showToast('Error: This batch is no longer in the QC Final stage or is inactive.', 'error');
+  async function rejectBatch() {
+    try {
+      const batchId = document.getElementById('qf-reject-batch-id').value;
+      const checkBatch = DB.Batches.find(batchId);
+      if (!checkBatch || checkBatch.currentStage !== 'quality' || checkBatch.status !== 'active') {
+        showToast('Error: This batch is no longer in the QC Final stage or is inactive.', 'error');
+        document.getElementById('qf-reject-modal').classList.add('hidden');
+        render();
+        return;
+      }
+      const inputQty = parseInt(document.getElementById('qf-reject-input-qty').value)||0;
+      const reason = document.getElementById('qf-reject-reason').value.trim();
+      const session = Auth.getSession();
+      const batch = DB.Batches.find(batchId) || {};
+      await DB.commitBatchAsync([
+        { type: 'insert', table: 'rejectionTracker', record: { batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'quality', qty:inputQty, date:new Date().toISOString(), reason, rejectedBy:session&&session.userId } },
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'quality', expectedStatus: 'active', changes: { status:'rejected' } }
+      ]);
       document.getElementById('qf-reject-modal').classList.add('hidden');
-      render();
-      return;
+      showToast('Batch rejected and recorded', 'success');
+      App.navigate(App.current);
+    } catch (err) {
+      console.error("QC Final reject error:", err);
+      showToast("Could not reject batch online: " + (err.message || err), "error");
     }
-    const inputQty = parseInt(document.getElementById('qf-reject-input-qty').value)||0;
-    const reason = document.getElementById('qf-reject-reason').value.trim();
-    const session = Auth.getSession();
-    const batch = DB.Batches.find(batchId) || {};
-    DB.RejectionTracker.insert({ batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'quality', qty:inputQty, date:new Date().toISOString(), reason, rejectedBy:session&&session.userId });
-    DB.Batches.update(batchId, { status:'rejected' });
-    document.getElementById('qf-reject-modal').classList.add('hidden');
-    showToast('Batch rejected and recorded', 'success');
-    App.navigate(App.current);
   }
 
   function openRecheck(batchId, inputQty) {
@@ -969,7 +987,7 @@ const QualityModule = (() => {
     document.getElementById('qf-rc-loss').value = Math.max(0, _rcInputQty - qty);
   }
 
-  function sendRecheck() {
+  async function sendRecheck() {
     try {
       const batchId = document.getElementById('qf-rc-batch-id').value;
       const checkBatch = DB.Batches.find(batchId);
@@ -1022,65 +1040,86 @@ const QualityModule = (() => {
         inspectorName
       };
 
-      DB.RecheckTracker.insert({
-        batchId,
-        fromStage: 'quality',
-        toStage,
-        qty: recheckQty,
-        recheckNo: iterNo,
-        date: dateStr,
-        lossQty,
-        recordedBy: session && session.userId,
-        recordedByName: inspectorName,
-        notes: document.getElementById('qf-rc-notes').value,
-        qcParams
-      });
+      const rcOps = [
+        {
+          type: 'insert',
+          table: 'recheckTracker',
+          record: {
+            batchId,
+            fromStage: 'quality',
+            toStage,
+            qty: recheckQty,
+            recheckNo: iterNo,
+            date: dateStr,
+            lossQty,
+            recordedBy: session && session.userId,
+            recordedByName: inspectorName,
+            notes: document.getElementById('qf-rc-notes').value,
+            qcParams
+          }
+        },
+        {
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId,
+            stage: 'quality',
+            inputQty: _rcInputQty,
+            outputQty: 0,
+            recheckQty,
+            lossQty,
+            movedTo: toStage,
+            movedFrom: 'quality',
+            date: dateStr,
+            isRecheck: true,
+            recheckNo: iterNo,
+            recordedBy: session && session.userId,
+            recordedByName: inspectorName,
+            inspectorName,
+            notes: document.getElementById('qf-rc-notes').value,
+            qcParams,
+            id_d1: qcParams.id_d1,
+            csd_a: qcParams.csd_a,
+            csd_r: qcParams.csd_r,
+            profile: qcParams.profile,
+            profile_delta: qcParams.profile_delta,
+            shift_offset: qcParams.shift_offset,
+            flash_projection: qcParams.flash_projection,
+            visual_defect: qcParams.visual_defect
+          }
+        },
+        {
+          type: 'update',
+          table: 'batches',
+          id: batchId,
+          expectedStage: 'quality',
+          expectedStatus: 'active',
+          changes: {
+            currentStage: toStage,
+            recheckCount: (batch && batch.recheckCount || 0) + 1,
+            recheckIteration: iterNo,
+            qcParams
+          }
+        }
+      ];
 
       if (lossQty > 0) {
-        DB.LossTracker.insert({
-          batchId,
-          stage: 'quality',
-          lossQty,
-          date: dateStr,
-          jmrefNo: batch && batch.jmrefNo,
-          partNo: batch && batch.partNo,
-          iterationNo: iterNo
+        rcOps.push({
+          type: 'insert',
+          table: 'lossTracker',
+          record: {
+            batchId,
+            stage: 'quality',
+            lossQty,
+            date: dateStr,
+            jmrefNo: batch && batch.jmrefNo,
+            partNo: batch && batch.partNo,
+            iterationNo: iterNo
+          }
         });
       }
 
-      DB.StageRecords.insert({
-        batchId,
-        stage: 'quality',
-        inputQty: _rcInputQty,
-        outputQty: 0,
-        recheckQty,
-        lossQty,
-        movedTo: toStage,
-        movedFrom: 'quality',
-        date: dateStr,
-        isRecheck: true,
-        recheckNo: iterNo,
-        recordedBy: session && session.userId,
-        recordedByName: inspectorName,
-        inspectorName,
-        notes: document.getElementById('qf-rc-notes').value,
-        qcParams,
-        id_d1: qcParams.id_d1,
-        csd_a: qcParams.csd_a,
-        csd_r: qcParams.csd_r,
-        profile: qcParams.profile,
-        profile_delta: qcParams.profile_delta,
-        shift_offset: qcParams.shift_offset,
-        flash_projection: qcParams.flash_projection,
-        visual_defect: qcParams.visual_defect
-      });
-
-      DB.Batches.update(batchId, {
-        currentStage: toStage,
-        recheckCount: (batch && batch.recheckCount || 0) + 1,
-        recheckIteration: iterNo,
-        qcParams
-      });
+      await DB.commitBatchAsync(rcOps);
 
       document.getElementById('qf-recheck-modal').classList.add('hidden');
       showToast('Batch sent for recheck #' + iterNo + ' to ' + (STAGE_LABELS[toStage]||toStage), 'success');

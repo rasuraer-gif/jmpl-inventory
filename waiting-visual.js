@@ -463,119 +463,138 @@ const WaitingVisualModule = (() => {
     }
   }
 
-  function saveRackDetails() {
-    const batchId = document.getElementById('wv-allocate-batch-id').value;
-    const rackNo = document.getElementById('wv-allocate-rack-no').value.trim();
-    const rackLocation = document.getElementById('wv-allocate-location').value.trim();
-    const boxNo = document.getElementById('wv-allocate-box-no').value.trim();
-    const rackNotes = document.getElementById('wv-allocate-details').value.trim();
-    const qty = parseInt(document.getElementById('wv-allocate-qty').value);
-    const bagNo = document.getElementById('wv-allocate-bag-no').value.trim();
+  async function saveRackDetails() {
+    try {
+      const batchId = document.getElementById('wv-allocate-batch-id').value;
+      const rackNo = document.getElementById('wv-allocate-rack-no').value.trim();
+      const rackLocation = document.getElementById('wv-allocate-location').value.trim();
+      const boxNo = document.getElementById('wv-allocate-box-no').value.trim();
+      const rackNotes = document.getElementById('wv-allocate-details').value.trim();
+      const qty = parseInt(document.getElementById('wv-allocate-qty').value);
+      const bagNo = document.getElementById('wv-allocate-bag-no').value.trim();
 
-    if (!rackNo) { showToast('Rack No is required', 'error'); return; }
-    if (!rackLocation) { showToast('Location is required', 'error'); return; }
-    if (isNaN(qty) || qty <= 0) { showToast('Please enter a valid Quantity', 'error'); return; }
-    if (!bagNo) { showToast('Bag No is required', 'error'); return; }
+      if (!rackNo) { showToast('Rack No is required', 'error'); return; }
+      if (!rackLocation) { showToast('Location is required', 'error'); return; }
+      if (isNaN(qty) || qty <= 0) { showToast('Please enter a valid Quantity', 'error'); return; }
+      if (!bagNo) { showToast('Bag No is required', 'error'); return; }
 
-    const b = _activeBatch;
-    const isStock = b.batchNo && b.batchNo.includes('-REC-');
-    const session = Auth.getSession();
+      const b = _activeBatch;
+      const isStock = b.batchNo && b.batchNo.includes('-REC-');
+      const session = Auth.getSession();
 
-    if (isStock) {
-      const trNo = document.getElementById('wv-allocate-trno').value.trim();
-      const shift = document.getElementById('wv-allocate-shift').value;
-      const purchaseDate = document.getElementById('wv-allocate-purchase-date').value;
-      const pressNo = document.getElementById('wv-allocate-press-move').value.trim();
-      const type = document.querySelector('[name=wv-allocate-type]:checked')?.value || 'inhouse';
-      const subBatchNo = document.getElementById('wv-allocate-sub-batch-no').value.trim();
+      if (isStock) {
+        const trNo = document.getElementById('wv-allocate-trno').value.trim();
+        const shift = document.getElementById('wv-allocate-shift').value;
+        const purchaseDate = document.getElementById('wv-allocate-purchase-date').value;
+        const pressNo = document.getElementById('wv-allocate-press-move').value.trim();
+        const type = document.querySelector('[name=wv-allocate-type]:checked')?.value || 'inhouse';
+        const subBatchNo = document.getElementById('wv-allocate-sub-batch-no').value.trim();
 
-      if (!trNo) { showToast('TR No is required', 'error'); return; }
-      if (!purchaseDate) { showToast('Purchase Date is required', 'error'); return; }
-      if (!pressNo) { showToast('Press No is required', 'error'); return; }
-      if (!subBatchNo) { showToast('Sub-batch number could not be generated', 'error'); return; }
+        if (!trNo) { showToast('TR No is required', 'error'); return; }
+        if (!purchaseDate) { showToast('Purchase Date is required', 'error'); return; }
+        if (!pressNo) { showToast('Press No is required', 'error'); return; }
+        if (!subBatchNo) { showToast('Sub-batch number could not be generated', 'error'); return; }
 
-      if (DB.Batches.all().some(x => x.batchNo === subBatchNo)) {
-        showToast('Sub-batch number already exists: ' + subBatchNo, 'error');
-        return;
-      }
-
-      const availableQty = getInputQty(b.id);
-      if (qty > availableQty) {
-        showToast(`Quantity (${qty}) exceeds available stock balance (${availableQty})`, 'error');
-        return;
-      }
-
-      // Deduct from master stock upload batch
-      const remainingQty = Math.max(0, availableQty - qty);
-      DB.Batches.update(b.id, {
-        initialQty: remainingQty,
-        status: remainingQty === 0 ? 'completed' : 'active',
-        completedAt: remainingQty === 0 ? new Date().toISOString() : null
-      });
-
-      // Create new sub-batch in waiting-visual stage
-      const subBatch = DB.Batches.insert({
-        batchNo: subBatchNo,
-        partId: b.partId,
-        partNo: b.partNo,
-        jmrefNo: b.jmrefNo,
-        description: b.description,
-        currentStage: 'waiting-visual',
-        status: 'active',
-        initialQty: qty,
-        trNo,
-        shift,
-        productionType: type,
-        pressNo,
-        productionDate: purchaseDate,
-        createdAt: new Date().toISOString(),
-        rackNo,
-        rackLocation,
-        boxNo,
-        notes: 'Sub-batch allocated from Stock Upload pool batch: ' + b.batchNo,
-        rackNotes,
-        rackQty: qty,
-        bagNo
-      });
-
-      // Insert incoming stage record for the sub-batch
-      DB.StageRecords.insert({
-        batchId: subBatch.id,
-        stage: 'stock',
-        inputQty: qty,
-        outputQty: qty,
-        lossQty: 0,
-        movedTo: 'waiting-visual',
-        movedFrom: 'stock',
-        date: new Date().toISOString().slice(0, 10),
-        recordedBy: session?.userId,
-        notes: 'Stock allocation'
-      });
-
-      document.getElementById('wv-allocate-modal').classList.add('hidden');
-      showToast('Sub-batch created and allocated successfully', 'success');
-      render();
-
-      // Trigger barcode print label for the sub-batch
-      setTimeout(() => {
-        const confirmPrint = confirm(`Would you like to print the label for the new sub-batch: ${subBatchNo}?`);
-        if (confirmPrint) {
-          window.printBarcode(subBatch.id);
+        if (DB.Batches.all().some(x => x.batchNo === subBatchNo)) {
+          showToast('Sub-batch number already exists: ' + subBatchNo, 'error');
+          return;
         }
-      }, 500);
 
-    } else {
-      DB.Batches.update(b.id, {
-        rackNo,
-        rackLocation,
-        boxNo,
-        rackNotes,
-        rackQty: qty,
-        bagNo
-      });
-      document.getElementById('wv-allocate-modal').classList.add('hidden');
-      showToast('Rack allocation saved successfully', 'success');
-      render();
+        const availableQty = getInputQty(b.id);
+        if (qty > availableQty) {
+          showToast(`Quantity (${qty}) exceeds available stock balance (${availableQty})`, 'error');
+          return;
+        }
+
+        const remainingQty = Math.max(0, availableQty - qty);
+        const subBatchId = DB.genId();
+
+        await DB.commitBatchAsync([
+          {
+            type: 'update',
+            table: 'batches',
+            id: b.id,
+            expectedStage: 'waiting-visual',
+            expectedStatus: 'active',
+            changes: {
+              initialQty: remainingQty,
+              status: remainingQty === 0 ? 'completed' : 'active',
+              completedAt: remainingQty === 0 ? new Date().toISOString() : null
+            }
+          },
+          {
+            type: 'insert',
+            table: 'batches',
+            id: subBatchId,
+            checkCloudDuplicate: true,
+            record: {
+              batchNo: subBatchNo,
+              partId: b.partId,
+              partNo: b.partNo,
+              jmrefNo: b.jmrefNo,
+              description: b.description,
+              currentStage: 'waiting-visual',
+              status: 'active',
+              initialQty: qty,
+              trNo,
+              shift,
+              productionType: type,
+              pressNo,
+              productionDate: purchaseDate,
+              createdAt: new Date().toISOString(),
+              rackNo,
+              rackLocation,
+              boxNo,
+              notes: 'Sub-batch allocated from Stock Upload pool batch: ' + b.batchNo,
+              rackNotes,
+              rackQty: qty,
+              bagNo
+            }
+          },
+          {
+            type: 'insert',
+            table: 'stageRecords',
+            record: {
+              batchId: subBatchId,
+              stage: 'stock',
+              inputQty: qty,
+              outputQty: qty,
+              lossQty: 0,
+              movedTo: 'waiting-visual',
+              movedFrom: 'stock',
+              date: new Date().toISOString().slice(0, 10),
+              recordedBy: session?.userId,
+              notes: 'Stock allocation'
+            }
+          }
+        ]);
+
+        document.getElementById('wv-allocate-modal').classList.add('hidden');
+        showToast('Sub-batch created and allocated successfully', 'success');
+        render();
+
+        setTimeout(() => {
+          const confirmPrint = confirm(`Would you like to print the label for the new sub-batch: ${subBatchNo}?`);
+          if (confirmPrint) {
+            window.printBarcode(subBatchId);
+          }
+        }, 500);
+      } else {
+        await DB.Batches.updateAsync(b.id, {
+          rackNo,
+          rackLocation,
+          boxNo,
+          rackNotes,
+          rackQty: qty,
+          bagNo
+        });
+        document.getElementById('wv-allocate-modal').classList.add('hidden');
+        showToast('Rack allocation saved successfully', 'success');
+        render();
+      }
+    } catch (err) {
+      console.error("Save rack allocation error:", err);
+      showToast("Could not save rack allocation online: " + (err.message || err), "error");
     }
   }
 
@@ -740,7 +759,7 @@ const WaitingVisualModule = (() => {
     }
   }
 
-  function process() {
+  async function process() {
     try {
       const batchId = document.getElementById('wv-process-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -794,62 +813,86 @@ const WaitingVisualModule = (() => {
       
 
       const remainingQty = Math.max(0, (_activeBatch.initialQty || 0) - totalDeducted);
+      const subBatchId = DB.genId();
 
-      DB.Batches.update(_activeBatch.id, {
-        initialQty: remainingQty,
-        status: remainingQty === 0 ? 'completed' : 'active',
-        completedAt: remainingQty === 0 ? new Date().toISOString() : null
-      });
+      const splitOps = [
+        {
+          type: 'update',
+          table: 'batches',
+          id: _activeBatch.id,
+          expectedStage: 'waiting-visual',
+          expectedStatus: 'active',
+          changes: {
+            initialQty: remainingQty,
+            status: remainingQty === 0 ? 'completed' : 'active',
+            completedAt: remainingQty === 0 ? new Date().toISOString() : null
+          }
+        },
+        {
+          type: 'insert',
+          table: 'batches',
+          id: subBatchId,
+          checkCloudDuplicate: true,
+          record: {
+            batchNo: subBatchNo,
+            partId: _activeBatch.partId,
+            partNo: _activeBatch.partNo,
+            jmrefNo: _activeBatch.jmrefNo,
+            description: _activeBatch.description,
+            currentStage: 'visual',
+            status: 'active',
+            initialQty: outputQty,
+            trNo,
+            shift,
+            productionType: typeVal,
+            pressNo,
+            productionDate: dateVal,
+            createdAt: new Date().toISOString(),
+            notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
+          }
+        },
+        {
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId: subBatchId,
+            stage: 'waiting-visual',
+            inputQty: totalDeducted,
+            outputQty: outputQty,
+            lossQty: lossQty,
+            movedTo: 'visual',
+            movedFrom: 'waiting-visual',
+            date: dateStr,
+            recordedBy: session?.userId,
+            notes: notes
+          }
+        }
+      ];
 
-      const subBatch = DB.Batches.insert({
-        batchNo: subBatchNo,
-        partId: _activeBatch.partId,
-        partNo: _activeBatch.partNo,
-        jmrefNo: _activeBatch.jmrefNo,
-        description: _activeBatch.description,
-        currentStage: 'visual',
-        status: 'active',
-        initialQty: outputQty,
-        trNo,
-        shift,
-        productionType: typeVal,
-        pressNo,
-        productionDate: dateVal,
-        createdAt: new Date().toISOString(),
-        notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
-      });
+      if (lossQty > 0) {
+        splitOps.push({
+          type: 'insert',
+          table: 'lossTracker',
+          record: {
+            batchId: subBatchId,
+            stage: 'waiting-visual',
+            lossQty,
+            date: dateStr,
+            jmrefNo: _activeBatch.jmrefNo,
+            partNo: _activeBatch.partNo
+          }
+        });
+      }
+
+      await DB.commitBatchAsync(splitOps);
 
       // Trigger barcode print label for the sub-batch
       setTimeout(() => {
         const confirmPrint = confirm(`Would you like to print the label for the new sub-batch: ${subBatchNo}?`);
         if (confirmPrint) {
-          window.printBarcode(subBatch.id);
+          window.printBarcode(subBatchId);
         }
       }, 500);
-
-      DB.StageRecords.insert({
-        batchId: subBatch.id,
-        stage: 'waiting-visual',
-        inputQty: totalDeducted,
-        outputQty: outputQty,
-        lossQty: lossQty,
-        movedTo: 'visual',
-        movedFrom: 'waiting-visual',
-        date: dateStr,
-        recordedBy: session?.userId,
-        notes: notes
-      });
-
-      if (lossQty > 0) {
-        DB.LossTracker.insert({
-          batchId: subBatch.id,
-          stage: 'waiting-visual',
-          lossQty,
-          date: dateStr,
-          jmrefNo: _activeBatch.jmrefNo,
-          partNo: _activeBatch.partNo
-        });
-      }
 
       document.getElementById('wv-process-modal').classList.add('hidden');
       showToast('Sub-batch created and moved to Visual Inspection', 'success');
@@ -857,9 +900,12 @@ const WaitingVisualModule = (() => {
       return;
     }
 
-    DB.StageRecords.insert({ batchId, stage:'waiting-visual', inputQty:_wvInputQty, outputQty, lossQty, movedTo:'visual', movedFrom:'waiting-visual', date:dateStr, recordedBy:session&&session.userId, notes:notes });
-    if (lossQty > 0) DB.LossTracker.insert({ batchId, stage:'waiting-visual', lossQty, date:dateStr, jmrefNo:batch&&batch.jmrefNo, partNo:batch&&batch.partNo });
-    DB.Batches.update(batchId, { currentStage:'visual', initialQty: outputQty, currentQty: outputQty, remainingQty: outputQty });
+    const ops = [
+      { type: 'insert', table: 'stageRecords', record: { batchId, stage:'waiting-visual', inputQty:_wvInputQty, outputQty, lossQty, movedTo:'visual', movedFrom:'waiting-visual', date:dateStr, recordedBy:session&&session.userId, notes:notes } },
+      { type: 'update', table: 'batches', id: batchId, expectedStage: 'waiting-visual', expectedStatus: 'active', changes: { currentStage:'visual', initialQty: outputQty, currentQty: outputQty, remainingQty: outputQty } }
+    ];
+    if (lossQty > 0) ops.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'waiting-visual', lossQty, date:dateStr, jmrefNo:batch&&batch.jmrefNo, partNo:batch&&batch.partNo } });
+    await DB.commitBatchAsync(ops);
     document.getElementById('wv-process-modal').classList.add('hidden');
     showToast('Batch moved to Visual Inspection', 'success');
     render();
@@ -877,32 +923,48 @@ const WaitingVisualModule = (() => {
     document.getElementById('wv-reject-modal').classList.remove('hidden');
   }
 
-  function rejectBatch() {
-    const batchId = document.getElementById('wv-reject-id').value;
-    const reason = document.getElementById('wv-reject-reason').value.trim();
-    if (!reason) { showToast('Rejection reason is required', 'error'); return; }
+  async function rejectBatch() {
+    try {
+      const batchId = document.getElementById('wv-reject-id').value;
+      const reason = document.getElementById('wv-reject-reason').value.trim();
+      if (!reason) { showToast('Rejection reason is required', 'error'); return; }
 
-    const batch = DB.Batches.find(batchId);
-    const qty = getInputQty(batchId);
-    const session = Auth.getSession();
+      const qty = getInputQty(batchId);
+      const session = Auth.getSession();
 
-    DB.RejectionTracker.insert({
-      batchId,
-      stage: 'waiting-visual',
-      qty,
-      reason,
-      rejectedBy: session?.userId,
-      date: new Date().toISOString()
-    });
+      await DB.commitBatchAsync([
+        {
+          type: 'insert',
+          table: 'rejectionTracker',
+          record: {
+            batchId,
+            stage: 'waiting-visual',
+            qty,
+            reason,
+            rejectedBy: session?.userId,
+            date: new Date().toISOString()
+          }
+        },
+        {
+          type: 'update',
+          table: 'batches',
+          id: batchId,
+          expectedStage: 'waiting-visual',
+          expectedStatus: 'active',
+          changes: {
+            status: 'rejected',
+            completedAt: new Date().toISOString()
+          }
+        }
+      ]);
 
-    DB.Batches.update(batchId, {
-      status: 'rejected',
-      completedAt: new Date().toISOString()
-    });
-
-    document.getElementById('wv-reject-modal').classList.add('hidden');
-    showToast('Batch rejected and scrapped', 'success');
-    render();
+      document.getElementById('wv-reject-modal').classList.add('hidden');
+      showToast('Batch rejected and scrapped', 'success');
+      render();
+    } catch (err) {
+      console.error("Waiting visual reject error:", err);
+      showToast("Could not reject batch online: " + (err.message || err), "error");
+    }
   }
 
   return { render, openProcess, openReject, openAllocate, saveRackDetails, process, rejectBatch, filterPending, filterHistory, calcLoss, updateDynamicBatchNo, updateAllocateDynamicBatchNo, changePage };

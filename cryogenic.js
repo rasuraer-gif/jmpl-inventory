@@ -392,7 +392,7 @@ const CryogenicModule = (() => {
       document.getElementById('cryo-loss-qty').value = Math.max(0, _cryoInputQty - out);
     }
   }
-  function process() {
+  async function process() {
     try {
       const batchId = document.getElementById('cryo-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -445,64 +445,88 @@ const CryogenicModule = (() => {
         }
       }
       const remainingQty = Math.max(0, (_activeBatch.initialQty || 0) - totalDeducted);
-
-      DB.Batches.update(_activeBatch.id, {
-        initialQty: remainingQty,
-        status: remainingQty === 0 ? 'completed' : 'active',
-        completedAt: remainingQty === 0 ? new Date().toISOString() : null
-      });
-
       const dateStr = new Date().toISOString().slice(0,10);
-      const subBatch = DB.Batches.insert({
-        batchNo: subBatchNo,
-        partId: _activeBatch.partId,
-        partNo: _activeBatch.partNo,
-        jmrefNo: _activeBatch.jmrefNo,
-        description: _activeBatch.description,
-        currentStage: destination,
-        status: 'active',
-        initialQty: outputQty,
-        trNo,
-        shift,
-        productionType: typeVal,
-        pressNo,
-        productionDate: dateVal,
-        vendorId: vendorId || '',
-        createdAt: new Date().toISOString(),
-        notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
-      });
+      const subBatchId = DB.genId();
+
+      const splitOps = [
+        {
+          type: 'update',
+          table: 'batches',
+          id: _activeBatch.id,
+          expectedStage: 'cryogenic',
+          expectedStatus: 'active',
+          changes: {
+            initialQty: remainingQty,
+            status: remainingQty === 0 ? 'completed' : 'active',
+            completedAt: remainingQty === 0 ? new Date().toISOString() : null
+          }
+        },
+        {
+          type: 'insert',
+          table: 'batches',
+          id: subBatchId,
+          checkCloudDuplicate: true,
+          record: {
+            batchNo: subBatchNo,
+            partId: _activeBatch.partId,
+            partNo: _activeBatch.partNo,
+            jmrefNo: _activeBatch.jmrefNo,
+            description: _activeBatch.description,
+            currentStage: destination,
+            status: 'active',
+            initialQty: outputQty,
+            trNo,
+            shift,
+            productionType: typeVal,
+            pressNo,
+            productionDate: dateVal,
+            vendorId: vendorId || '',
+            createdAt: new Date().toISOString(),
+            notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
+          }
+        },
+        {
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId: subBatchId,
+            stage: 'cryogenic',
+            inputQty: totalDeducted,
+            outputQty: outputQty,
+            lossQty: lossQty,
+            vendorId: vendorId || '',
+            movedTo: destination,
+            movedFrom: 'cryogenic',
+            date: dateStr,
+            recordedBy: session?.userId,
+            notes: notes
+          }
+        }
+      ];
+
+      if (lossQty > 0) {
+        splitOps.push({
+          type: 'insert',
+          table: 'lossTracker',
+          record: {
+            batchId: subBatchId,
+            stage: 'cryogenic',
+            lossQty,
+            date: dateStr,
+            jmrefNo: _activeBatch.jmrefNo,
+            partNo: _activeBatch.partNo
+          }
+        });
+      }
+
+      await DB.commitBatchAsync(splitOps);
 
       setTimeout(() => {
         const confirmPrint = confirm(`Would you like to print the label for the new sub-batch: ${subBatchNo}?`);
         if (confirmPrint) {
-          window.printBarcode(subBatch.id);
+          window.printBarcode(subBatchId);
         }
       }, 500);
-
-      DB.StageRecords.insert({
-        batchId: subBatch.id,
-        stage: 'cryogenic',
-        inputQty: totalDeducted,
-        outputQty: outputQty,
-        lossQty: lossQty,
-        vendorId: vendorId || '',
-        movedTo: destination,
-        movedFrom: 'cryogenic',
-        date: dateStr,
-        recordedBy: session?.userId,
-        notes: notes
-      });
-
-      if (lossQty > 0) {
-        DB.LossTracker.insert({
-          batchId: subBatch.id,
-          stage: 'cryogenic',
-          lossQty,
-          date: dateStr,
-          jmrefNo: _activeBatch.jmrefNo,
-          partNo: _activeBatch.partNo
-        });
-      }
 
       document.getElementById('cryo-process-modal').classList.add('hidden');
       showToast('Sub-batch created and moved to ' + (STAGE_LABELS[destination] || destination), 'success');
@@ -520,9 +544,12 @@ const CryogenicModule = (() => {
     const batch = DB.Batches.find(batchId);
     const dateStr = new Date().toISOString().slice(0,10);
 
-    DB.StageRecords.insert({ batchId, stage:'cryogenic', inputQty, outputQty, lossQty, vendorId: vendorId || '', movedTo:destination, movedFrom:'cryogenic', date:dateStr, recordedBy:session?.userId, notes:notes });
-    if (lossQty > 0) DB.LossTracker.insert({ batchId, stage:'cryogenic', lossQty, date:dateStr, jmrefNo:batch?.jmrefNo, partNo:batch?.partNo });
-    DB.Batches.update(batchId, { currentStage:destination, vendorId: vendorId || '' });
+    const ops = [
+      { type: 'insert', table: 'stageRecords', record: { batchId, stage:'cryogenic', inputQty, outputQty, lossQty, vendorId: vendorId || '', movedTo:destination, movedFrom:'cryogenic', date:dateStr, recordedBy:session?.userId, notes:notes } },
+      { type: 'update', table: 'batches', id: batchId, expectedStage: 'cryogenic', expectedStatus: 'active', changes: { currentStage:destination, vendorId: vendorId || '' } }
+    ];
+    if (lossQty > 0) ops.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'cryogenic', lossQty, date:dateStr, jmrefNo:batch?.jmrefNo, partNo:batch?.partNo } });
+    await DB.commitBatchAsync(ops);
     document.getElementById('cryo-process-modal').classList.add('hidden');
     showToast('Batch moved to ' + (STAGE_LABELS[destination] || destination), 'success');
     App.navigate(App.current);
@@ -538,16 +565,23 @@ const CryogenicModule = (() => {
     document.getElementById('cryo-reject-reason').value = '';
     document.getElementById('cryo-reject-modal').classList.remove('hidden');
   }
-  function rejectBatch() {
-    const batchId = document.getElementById('cryo-reject-id').value;
-    const reason = document.getElementById('cryo-reject-reason').value.trim();
-    const session = Auth.getSession();
-    const batch = DB.Batches.find(batchId) || {};
-    DB.RejectionTracker.insert({ batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'cryogenic', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session?.userId });
-    DB.Batches.update(batchId, { status:'rejected' });
-    document.getElementById('cryo-reject-modal').classList.add('hidden');
-    showToast('Batch rejected', 'success');
-    render();
+  async function rejectBatch() {
+    try {
+      const batchId = document.getElementById('cryo-reject-id').value;
+      const reason = document.getElementById('cryo-reject-reason').value.trim();
+      const session = Auth.getSession();
+      const batch = DB.Batches.find(batchId) || {};
+      await DB.commitBatchAsync([
+        { type: 'insert', table: 'rejectionTracker', record: { batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'cryogenic', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session?.userId } },
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'cryogenic', expectedStatus: 'active', changes: { status:'rejected' } }
+      ]);
+      document.getElementById('cryo-reject-modal').classList.add('hidden');
+      showToast('Batch rejected', 'success');
+      render();
+    } catch (err) {
+      console.error("Cryogenic reject error:", err);
+      showToast("Could not reject batch online: " + (err.message || err), "error");
+    }
   }
   let _filterTimer = null;
   function filterPending(val) {

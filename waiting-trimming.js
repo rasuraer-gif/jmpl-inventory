@@ -341,7 +341,7 @@ const WaitingTrimmingModule = (() => {
     document.getElementById('wt-process-modal').classList.remove('hidden');
   }
 
-  function process() {
+  async function process() {
     try {
       const batchId = document.getElementById('wt-process-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -362,26 +362,37 @@ const WaitingTrimmingModule = (() => {
     const session = Auth.getSession();
     const dateStr = new Date().toISOString().slice(0,10);
 
-    // Write Stage Record transition
-    DB.StageRecords.insert({
-      batchId,
-      stage: 'waiting-trimming',
-      inputQty: _wtInputQty,
-      outputQty: _wtInputQty,
-      lossQty: 0,
-      vendorId: vendorId,
-      movedTo: 'trimming',
-      movedFrom: 'waiting-trimming',
-      date: dateStr,
-      recordedBy: session?.userId,
-      notes: notes
-    });
-
-    // Move batch to trimming and assign vendor
-    DB.Batches.update(batchId, {
-      currentStage: 'trimming',
-      vendorId: vendorId
-    });
+    // Write Stage Record + Batch update atomically
+    await DB.commitBatchAsync([
+      {
+        type: 'insert',
+        table: 'stageRecords',
+        record: {
+          batchId,
+          stage: 'waiting-trimming',
+          inputQty: _wtInputQty,
+          outputQty: _wtInputQty,
+          lossQty: 0,
+          vendorId: vendorId,
+          movedTo: 'trimming',
+          movedFrom: 'waiting-trimming',
+          date: dateStr,
+          recordedBy: session?.userId,
+          notes: notes
+        }
+      },
+      {
+        type: 'update',
+        table: 'batches',
+        id: batchId,
+        expectedStage: 'waiting-trimming',
+        expectedStatus: 'active',
+        changes: {
+          currentStage: 'trimming',
+          vendorId: vendorId
+        }
+      }
+    ]);
 
     document.getElementById('wt-process-modal').classList.add('hidden');
     showToast('Batch moved to Trimming stage successfully', 'success');

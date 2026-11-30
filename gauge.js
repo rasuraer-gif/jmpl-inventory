@@ -334,7 +334,7 @@ const GaugeModule = (() => {
       document.getElementById('gauge-loss-qty').value = Math.max(0, _gaugeInputQty - out);
     }
   }
-  function process() {
+  async function process() {
     try {
       const batchId = document.getElementById('gauge-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -388,61 +388,85 @@ const GaugeModule = (() => {
       
 
       const remainingQty = Math.max(0, (_activeBatch.initialQty || 0) - totalDeducted);
+      const subBatchId = DB.genId();
 
-      DB.Batches.update(_activeBatch.id, {
-        initialQty: remainingQty,
-        status: remainingQty === 0 ? 'completed' : 'active',
-        completedAt: remainingQty === 0 ? new Date().toISOString() : null
-      });
+      const splitOps = [
+        {
+          type: 'update',
+          table: 'batches',
+          id: _activeBatch.id,
+          expectedStage: 'gauge',
+          expectedStatus: 'active',
+          changes: {
+            initialQty: remainingQty,
+            status: remainingQty === 0 ? 'completed' : 'active',
+            completedAt: remainingQty === 0 ? new Date().toISOString() : null
+          }
+        },
+        {
+          type: 'insert',
+          table: 'batches',
+          id: subBatchId,
+          checkCloudDuplicate: true,
+          record: {
+            batchNo: subBatchNo,
+            partId: _activeBatch.partId,
+            partNo: _activeBatch.partNo,
+            jmrefNo: _activeBatch.jmrefNo,
+            description: _activeBatch.description,
+            currentStage: 'quality',
+            status: 'active',
+            initialQty: outputQty,
+            trNo,
+            shift,
+            productionType: typeVal,
+            pressNo,
+            productionDate: dateVal,
+            createdAt: new Date().toISOString(),
+            notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
+          }
+        },
+        {
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId: subBatchId,
+            stage: 'gauge',
+            inputQty: totalDeducted,
+            outputQty: outputQty,
+            lossQty: lossQty,
+            movedTo: 'quality',
+            movedFrom: 'gauge',
+            date: dateStr,
+            recordedBy: session?.userId,
+            notes: notes
+          }
+        }
+      ];
 
-      const subBatch = DB.Batches.insert({
-        batchNo: subBatchNo,
-        partId: _activeBatch.partId,
-        partNo: _activeBatch.partNo,
-        jmrefNo: _activeBatch.jmrefNo,
-        description: _activeBatch.description,
-        currentStage: 'quality',
-        status: 'active',
-        initialQty: outputQty,
-        trNo,
-        shift,
-        productionType: typeVal,
-        pressNo,
-        productionDate: dateVal,
-        createdAt: new Date().toISOString(),
-        notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
-      });
+      if (lossQty > 0) {
+        splitOps.push({
+          type: 'insert',
+          table: 'lossTracker',
+          record: {
+            batchId: subBatchId,
+            stage: 'gauge',
+            lossQty,
+            date: dateStr,
+            jmrefNo: _activeBatch.jmrefNo,
+            partNo: _activeBatch.partNo
+          }
+        });
+      }
+
+      await DB.commitBatchAsync(splitOps);
 
       setTimeout(() => {
         const confirmPrint = confirm(`Would you like to print the label for the new sub-batch: ${subBatchNo}?`);
         if (confirmPrint) {
-          window.printBarcode(subBatch.id);
+          window.printBarcode(subBatchId);
         }
       }, 500);
-
-      DB.StageRecords.insert({
-        batchId: subBatch.id,
-        stage: 'gauge',
-        inputQty: totalDeducted,
-        outputQty: outputQty,
-        lossQty: lossQty,
-        movedTo: 'quality',
-        movedFrom: 'gauge',
-        date: dateStr,
-        recordedBy: session?.userId,
-        notes: notes
-      });
-
-      if (lossQty > 0) {
-        DB.LossTracker.insert({
-          batchId: subBatch.id,
-          stage: 'gauge',
-          lossQty,
-          date: dateStr,
-          jmrefNo: _activeBatch.jmrefNo,
-          partNo: _activeBatch.partNo
-        });
-      }
 
       document.getElementById('gauge-process-modal').classList.add('hidden');
       showToast('Sub-batch created and moved to Quality Final', 'success');
@@ -450,9 +474,12 @@ const GaugeModule = (() => {
       return;
     }
 
-    DB.StageRecords.insert({ batchId, stage:'gauge', inputQty:_gaugeInputQty, outputQty, lossQty, movedTo:'quality', movedFrom:'gauge', date:dateStr, recordedBy:session&&session.userId, notes:notes });
-    if (lossQty > 0) DB.LossTracker.insert({ batchId, stage:'gauge', lossQty, date:dateStr, jmrefNo:batch&&batch.jmrefNo, partNo:batch&&batch.partNo });
-    DB.Batches.update(batchId, { currentStage:'quality' });
+    const ops = [
+      { type: 'insert', table: 'stageRecords', record: { batchId, stage:'gauge', inputQty:_gaugeInputQty, outputQty, lossQty, movedTo:'quality', movedFrom:'gauge', date:dateStr, recordedBy:session&&session.userId, notes:notes } },
+      { type: 'update', table: 'batches', id: batchId, expectedStage: 'gauge', expectedStatus: 'active', changes: { currentStage:'quality' } }
+    ];
+    if (lossQty > 0) ops.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'gauge', lossQty, date:dateStr, jmrefNo:batch&&batch.jmrefNo, partNo:batch&&batch.partNo } });
+    await DB.commitBatchAsync(ops);
     document.getElementById('gauge-process-modal').classList.add('hidden');
     showToast('Batch moved to Quality Final', 'success');
     App.navigate(App.current);
@@ -468,16 +495,23 @@ const GaugeModule = (() => {
     document.getElementById('gauge-reject-reason').value = '';
     document.getElementById('gauge-reject-modal').classList.remove('hidden');
   }
-  function rejectBatch() {
-    const batchId = document.getElementById('gauge-reject-id').value;
-    const reason = document.getElementById('gauge-reject-reason').value.trim();
-    const session = Auth.getSession();
-    const batch = DB.Batches.find(batchId) || {};
-    DB.RejectionTracker.insert({ batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'gauge', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session&&session.userId });
-    DB.Batches.update(batchId, { status:'rejected' });
-    document.getElementById('gauge-reject-modal').classList.add('hidden');
-    showToast('Batch rejected', 'success');
-    render();
+  async function rejectBatch() {
+    try {
+      const batchId = document.getElementById('gauge-reject-id').value;
+      const reason = document.getElementById('gauge-reject-reason').value.trim();
+      const session = Auth.getSession();
+      const batch = DB.Batches.find(batchId) || {};
+      await DB.commitBatchAsync([
+        { type: 'insert', table: 'rejectionTracker', record: { batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'gauge', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session&&session.userId } },
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'gauge', expectedStatus: 'active', changes: { status:'rejected' } }
+      ]);
+      document.getElementById('gauge-reject-modal').classList.add('hidden');
+      showToast('Batch rejected', 'success');
+      render();
+    } catch (err) {
+      console.error("Gauge reject error:", err);
+      showToast("Could not reject batch online: " + (err.message || err), "error");
+    }
   }
   let _filterTimer = null;
   function filterPending(val) {

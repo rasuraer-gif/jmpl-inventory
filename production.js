@@ -762,66 +762,89 @@ const ProductionModule = (() => {
         }
 
         const totalDeducted = outputQty + lossQty;
-        
         const remainingQty = Math.max(0, (_activeBatch.initialQty || 0) - totalDeducted);
-        
-        await DB.Batches.updateAsync(_activeBatch.id, {
-          initialQty: remainingQty,
-          status: remainingQty === 0 ? 'completed' : 'active',
-          completedAt: remainingQty === 0 ? new Date().toISOString() : null
-        });
+        const subBatchId = DB.genId();
 
-        const subBatch = await DB.Batches.insertAsync({
-          batchNo: subBatchNo,
-          partId: _activeBatch.partId,
-          partNo: _activeBatch.partNo,
-          jmrefNo: _activeBatch.jmrefNo,
-          description: _activeBatch.description,
-          currentStage: destination,
-          status: 'active',
-          initialQty: outputQty,
-          trNo,
-          shift,
-          productionType: typeVal,
-          pressNo,
-          productionDate: dateVal,
-          vendorId: vendorId || '',
-          createdAt: new Date().toISOString(),
-          notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
-        });
+        const splitOps = [
+          {
+            type: 'update',
+            table: 'batches',
+            id: _activeBatch.id,
+            expectedStage: 'production',
+            expectedStatus: 'active',
+            changes: {
+              initialQty: remainingQty,
+              status: remainingQty === 0 ? 'completed' : 'active',
+              completedAt: remainingQty === 0 ? new Date().toISOString() : null
+            }
+          },
+          {
+            type: 'insert',
+            table: 'batches',
+            id: subBatchId,
+            checkCloudDuplicate: true,
+            record: {
+              batchNo: subBatchNo,
+              partId: _activeBatch.partId,
+              partNo: _activeBatch.partNo,
+              jmrefNo: _activeBatch.jmrefNo,
+              description: _activeBatch.description,
+              currentStage: destination,
+              status: 'active',
+              initialQty: outputQty,
+              trNo,
+              shift,
+              productionType: typeVal,
+              pressNo,
+              productionDate: dateVal,
+              vendorId: vendorId || '',
+              createdAt: new Date().toISOString(),
+              notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
+            }
+          },
+          {
+            type: 'insert',
+            table: 'stageRecords',
+            record: {
+              batchId: subBatchId,
+              stage: 'production',
+              inputQty: totalDeducted,
+              outputQty: outputQty,
+              lossQty: lossQty,
+              vendorId: vendorId || '',
+              movedTo: destination,
+              movedFrom: 'production',
+              date: dateStr,
+              recordedBy: session?.userId,
+              notes: notes
+            }
+          }
+        ];
+
+        if (lossQty > 0) {
+          splitOps.push({
+            type: 'insert',
+            table: 'lossTracker',
+            record: {
+              batchId: subBatchId,
+              stage: 'production',
+              lossQty,
+              date: dateStr,
+              jmrefNo: _activeBatch.jmrefNo,
+              partNo: _activeBatch.partNo
+            }
+          });
+        }
+
+        await DB.commitBatchAsync(splitOps);
 
         // Trigger barcode print label for the sub-batch
         setTimeout(() => {
           const confirmPrint = confirm(`Would you like to print the label for the new sub-batch: ${subBatchNo}?`);
           if (confirmPrint) {
-            window.printBarcode(subBatch.id);
+            window.printBarcode(subBatchId);
           }
         }, 500);
-
-        await DB.StageRecords.insertAsync({
-          batchId: subBatch.id,
-          stage: 'production',
-          inputQty: totalDeducted,
-          outputQty: outputQty,
-          lossQty: lossQty,
-          vendorId: vendorId || '',
-          movedTo: destination,
-          movedFrom: 'production',
-          date: dateStr,
-          recordedBy: session?.userId,
-          notes: notes
-        });
-
-        if (lossQty > 0) {
-          await DB.LossTracker.insertAsync({
-            batchId: subBatch.id,
-            stage: 'production',
-            lossQty,
-            date: dateStr,
-            jmrefNo: _activeBatch.jmrefNo,
-            partNo: _activeBatch.partNo
-          });
-        }
 
         document.getElementById('prod-move-modal').classList.add('hidden');
         showToast('Sub-batch created and moved to ' + destination, 'success');
@@ -831,7 +854,7 @@ const ProductionModule = (() => {
 
       const moveOps = [
         { type: 'insert', table: 'stageRecords', record: { batchId, stage:'production', inputQty, outputQty, lossQty, vendorId: vendorId || '', movedTo:destination, movedFrom:'production', date:dateStr, recordedBy:session?.userId, notes } },
-        { type: 'update', table: 'batches', id: batchId, changes: { currentStage: destination, initialQty: outputQty, vendorId: vendorId || '' } }
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'production', expectedStatus: 'active', changes: { currentStage: destination, initialQty: outputQty, vendorId: vendorId || '' } }
       ];
       if (lossQty > 0) {
         moveOps.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'production', lossQty, date:dateStr, jmrefNo:batch.jmrefNo, partNo:batch.partNo } });
@@ -855,16 +878,23 @@ const ProductionModule = (() => {
     document.getElementById('prod-reject-modal').classList.remove('hidden');
   }
 
-  function rejectBatch() {
-    const batchId = document.getElementById('reject-batch-id').value;
-    const reason = document.getElementById('reject-reason').value.trim();
-    const session = Auth.getSession();
-    const batch = DB.Batches.find(batchId);
-    DB.RejectionTracker.insert({ batchId, stage:'production', qty: batch?.initialQty||0, date: new Date().toISOString(), reason, rejectedBy: session?.userId });
-    DB.Batches.update(batchId, { status:'rejected' });
-    document.getElementById('prod-reject-modal').classList.add('hidden');
-    showToast('Batch rejected and recorded', 'success');
-    renderStats(); renderTab('active');
+  async function rejectBatch() {
+    try {
+      const batchId = document.getElementById('reject-batch-id').value;
+      const reason = document.getElementById('reject-reason').value.trim();
+      const session = Auth.getSession();
+      const batch = DB.Batches.find(batchId);
+      await DB.commitBatchAsync([
+        { type: 'insert', table: 'rejectionTracker', record: { batchId, stage:'production', qty: batch?.initialQty||0, date: new Date().toISOString(), reason, rejectedBy: session?.userId } },
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'production', expectedStatus: 'active', changes: { status:'rejected' } }
+      ]);
+      document.getElementById('prod-reject-modal').classList.add('hidden');
+      showToast('Batch rejected and recorded', 'success');
+      renderStats(); renderTab('active');
+    } catch (err) {
+      console.error("Production reject error:", err);
+      showToast("Could not reject batch online: " + (err.message || err), "error");
+    }
   }
 
   function showPartDropdown() {
@@ -918,6 +948,12 @@ const ProductionModule = (() => {
     const jmrefList = document.getElementById('prod-jmref-dropdown');
     if (jmrefList) jmrefList.classList.add('hidden');
 
+    // Clear auto-populated mould type and flow before potentially auto-selecting single mould
+    const typeInp = document.getElementById('prod-mould-type');
+    if (typeInp) typeInp.value = '';
+    const flowInp = document.getElementById('prod-process-flow');
+    if (flowInp) flowInp.value = '';
+
     // Populate moulds dropdown
     const part = DB.Master.find(id);
     const mouldSelect = document.getElementById('prod-mould-no');
@@ -933,12 +969,6 @@ const ProductionModule = (() => {
         }
       }
     }
-    
-    // Clear auto-populated mould type and flow
-    const typeInp = document.getElementById('prod-mould-type');
-    if (typeInp) typeInp.value = '';
-    const flowInp = document.getElementById('prod-process-flow');
-    if (flowInp) flowInp.value = '';
     
     updateDynamicBatchNo();
 
@@ -1608,17 +1638,18 @@ const ProductionModule = (() => {
         defaultNotes += ` | Material: ${sourceRmCode} via ${sourceRmDcNo}${rmConsumedQty > 0 ? ` (${rmConsumedQty} ${rmUom})` : ''}`;
       }
       
-      const batch = await DB.Batches.insertAsync({ 
+      const batchId = DB.genId();
+      const batchRecord = {
         batchNo,
-        partId, 
-        partNo: part.partNo, 
-        jmrefNo: part.jmrefNo, 
-        description: part.description, 
-        currentStage: dest, 
-        status: 'active', 
-        productionType: type, 
-        subcontractorId: subId || null, 
-        operatorId: opId || null, 
+        partId,
+        partNo: part.partNo,
+        jmrefNo: part.jmrefNo,
+        description: part.description,
+        currentStage: dest,
+        status: 'active',
+        productionType: type,
+        subcontractorId: subId || null,
+        operatorId: opId || null,
         initialQty: qty,
         shift,
         trNo,
@@ -1633,15 +1664,17 @@ const ProductionModule = (() => {
         sourceRmCode: sourceRmCode || '',
         sourceRmUom: rmUom || 'Kg',
         rmConsumedQty: rmConsumedQty || 0
-      });
-      
-      const followUpOps = [];
+      };
+
+      const createOps = [
+        { type: 'insert', table: 'batches', id: batchId, checkCloudDuplicate: true, record: batchRecord }
+      ];
       if (type === 'subcontractor' || dest !== 'production') {
-        followUpOps.push({
+        createOps.push({
           type: 'insert',
           table: 'stageRecords',
           record: {
-            batchId: batch.id,
+            batchId: batchId,
             stage: 'production',
             inputQty: qty,
             outputQty: qty,
@@ -1657,11 +1690,11 @@ const ProductionModule = (() => {
       }
 
       if (type !== 'subcontractor') {
-        followUpOps.push({
+        createOps.push({
           type: 'insert',
           table: 'productionRecords',
           record: {
-            batchId: batch.id,
+            batchId: batchId,
             operatorId: opId || null,
             noOfLifts: lifts,
             date: prodDate,
@@ -1673,9 +1706,7 @@ const ProductionModule = (() => {
         });
       }
 
-      if (followUpOps.length > 0) {
-        await DB.commitBatchAsync(followUpOps);
-      }
+      const [batch] = await DB.commitBatchAsync(createOps);
       
       showToast('Batch ' + batch.batchNo + ' created successfully', 'success');
       renderStats();
@@ -1963,66 +1994,85 @@ const ProductionModule = (() => {
     }
   }
 
-  function saveBatchEdit() {
-    const batchId = document.getElementById('edit-batch-db-id').value;
-    const b = DB.Batches.find(batchId);
-    if (!b) return;
+  async function saveBatchEdit() {
+    try {
+      const batchId = document.getElementById('edit-batch-db-id').value;
+      const b = DB.Batches.find(batchId);
+      if (!b) return;
 
-    const mouldNo = parseInt(document.getElementById('edit-batch-mould-no').value, 10);
-    if (isNaN(mouldNo)) { showToast('Please select a Mould No', 'error'); return; }
+      const mouldNo = parseInt(document.getElementById('edit-batch-mould-no').value, 10);
+      if (isNaN(mouldNo)) { showToast('Please select a Mould No', 'error'); return; }
 
-    const prodDate = document.getElementById('edit-batch-date').value;
-    if (!prodDate) { showToast('Please select a Production Date', 'error'); return; }
+      const prodDate = document.getElementById('edit-batch-date').value;
+      if (!prodDate) { showToast('Please select a Production Date', 'error'); return; }
 
-    const trNo = document.getElementById('edit-batch-trno').value.trim();
-    if (!trNo) { showToast('Please enter a TR No', 'error'); return; }
+      const trNo = document.getElementById('edit-batch-trno').value.trim();
+      if (!trNo) { showToast('Please enter a TR No', 'error'); return; }
 
-    const type = document.querySelector('input[name="edit-prod-type"]:checked')?.value || 'inhouse';
-    const shift = type === 'subcontractor' ? 'day' : document.getElementById('edit-batch-shift').value;
-    const pressNo = type === 'subcontractor' ? '1' : document.getElementById('edit-batch-press-no').value.trim();
-    if (type !== 'subcontractor' && !pressNo) { showToast('Please enter a Press No', 'error'); return; }
- 
-    const opId = type === 'subcontractor' ? '' : (document.getElementById('edit-batch-op').value || '');
-    if (type !== 'subcontractor' && !opId) { showToast('Please select an operator', 'error'); return; }
+      const type = document.querySelector('input[name="edit-prod-type"]:checked')?.value || 'inhouse';
+      const shift = type === 'subcontractor' ? 'day' : document.getElementById('edit-batch-shift').value;
+      const pressNo = type === 'subcontractor' ? '1' : document.getElementById('edit-batch-press-no').value.trim();
+      if (type !== 'subcontractor' && !pressNo) { showToast('Please enter a Press No', 'error'); return; }
+   
+      const opId = type === 'subcontractor' ? '' : (document.getElementById('edit-batch-op').value || '');
+      if (type !== 'subcontractor' && !opId) { showToast('Please select an operator', 'error'); return; }
 
-    const subcontractorId = type === 'subcontractor' ? (document.getElementById('edit-batch-sub').value || '') : '';
-    if (type === 'subcontractor' && !subcontractorId) { showToast('Please select a subcontractor', 'error'); return; }
+      const subcontractorId = type === 'subcontractor' ? (document.getElementById('edit-batch-sub').value || '') : '';
+      if (type === 'subcontractor' && !subcontractorId) { showToast('Please select a subcontractor', 'error'); return; }
 
-    const qty = parseInt(document.getElementById('edit-batch-qty').value, 10);
-    if (isNaN(qty) || qty < 1) { showToast('Please enter a valid quantity', 'error'); return; }
+      const qty = parseInt(document.getElementById('edit-batch-qty').value, 10);
+      if (isNaN(qty) || qty < 1) { showToast('Please enter a valid quantity', 'error'); return; }
 
-    const lifts = type === 'subcontractor' ? 0 : (parseInt(document.getElementById('edit-batch-lifts').value, 10) || 0);
-    const notes = document.getElementById('edit-batch-notes').value.trim();
+      const lifts = type === 'subcontractor' ? 0 : (parseInt(document.getElementById('edit-batch-lifts').value, 10) || 0);
+      const notes = document.getElementById('edit-batch-notes').value.trim();
 
-    DB.Batches.update(batchId, {
-      mouldNo,
-      productionDate: prodDate,
-      trNo,
-      shift,
-      pressNo,
-      productionType: type,
-      operatorId: opId || null,
-      subcontractorId: subcontractorId || null,
-      initialQty: qty,
-      lifts,
-      notes
-    });
+      const editOps = [
+        {
+          type: 'update',
+          table: 'batches',
+          id: batchId,
+          changes: {
+            mouldNo,
+            productionDate: prodDate,
+            trNo,
+            shift,
+            pressNo,
+            productionType: type,
+            operatorId: opId || null,
+            subcontractorId: subcontractorId || null,
+            initialQty: qty,
+            lifts,
+            notes
+          }
+        }
+      ];
 
-    const editProdRec = (typeof DB !== 'undefined' && DB.ProductionRecords) ? DB.ProductionRecords.byBatch(batchId)[0] : null;
-    if (editProdRec) {
-      DB.ProductionRecords.update(editProdRec.id, {
-        noOfLifts: lifts,
-        operatorId: opId || null,
-        date: prodDate,
-        shift,
-        trNo,
-        pressNo
-      });
+      const editProdRec = (typeof DB !== 'undefined' && DB.ProductionRecords) ? DB.ProductionRecords.byBatch(batchId)[0] : null;
+      if (editProdRec) {
+        editOps.push({
+          type: 'update',
+          table: 'productionRecords',
+          id: editProdRec.id,
+          changes: {
+            noOfLifts: lifts,
+            operatorId: opId || null,
+            date: prodDate,
+            shift,
+            trNo,
+            pressNo
+          }
+        });
+      }
+
+      await DB.commitBatchAsync(editOps);
+
+      showToast('Batch details updated successfully', 'success');
+      document.getElementById('prod-edit-batch-modal').classList.add('hidden');
+      render();
+    } catch (err) {
+      console.error("Edit batch error:", err);
+      showToast("Could not update batch online: " + (err.message || err), "error");
     }
-
-    showToast('Batch details updated successfully', 'success');
-    document.getElementById('prod-edit-batch-modal').classList.add('hidden');
-    render();
   }
 
   function toggleAllActive(chk) {

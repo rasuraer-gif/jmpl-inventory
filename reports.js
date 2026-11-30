@@ -234,15 +234,8 @@ const ReportsModule = (() => {
       const targetDest = latestRecord.movedTo || latestRecord.toStage;
       if (targetDest && validStages.includes(targetDest)) {
         if (effectiveStage !== targetDest) {
+          // Read-only report override: never mutate live Firestore batches during report rendering
           effectiveStage = targetDest;
-          if (b.currentStage !== targetDest) {
-            b.currentStage = targetDest;
-            try {
-              if (typeof DB !== 'undefined' && DB.Batches && typeof DB.Batches.update === 'function') {
-                DB.Batches.update(b.id, { currentStage: targetDest });
-              }
-            } catch (e) {}
-          }
         }
       } else if (latestRecord.stage && validStages.includes(latestRecord.stage) && !latestRecord.movedTo) {
         effectiveStage = latestRecord.stage;

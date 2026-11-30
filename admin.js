@@ -1697,13 +1697,21 @@ const AdminModule = (() => {
     }
   }
 
+  function refreshBatchTable() {
+    const tbody = document.getElementById('admin-batch-table-body');
+    if (tbody) {
+      const searchInput = document.getElementById('admin-batch-search');
+      tbody.innerHTML = renderAdminBatchRows(searchInput ? searchInput.value : '');
+    }
+  }
+
   function changeBatchPage(page) {
     batchCurrentPage = page;
     const searchInput = document.getElementById('admin-batch-search');
     filterAdminBatches(searchInput ? searchInput.value : '', false);
   }
 
-  function saveBatchStage(batchId) {
+  async function saveBatchStage(batchId) {
     const select = document.getElementById(`admin-stage-select-${batchId}`);
     if (!select) return;
     const newStage = select.value;
@@ -1754,31 +1762,40 @@ const AdminModule = (() => {
         const session = typeof Auth !== 'undefined' ? Auth.getSession() : null;
         const dateStr = new Date().toISOString().slice(0, 10);
 
-        DB.StageRecords.insert({
-          batchId: batchId,
-          stage: oldStage,
-          inputQty: targetQty,
-          outputQty: targetQty,
-          lossQty: 0,
-          movedFrom: oldStage,
-          movedTo: newStage,
-          date: dateStr,
-          recordedBy: session?.userId,
-          notes: `changed via batch by admin`
-        });
-
-        DB.Batches.update(batchId, { 
-          currentStage: newStage, 
-          status: status,
-          remainingQty: targetQty
-        });
+        await DB.commitBatchAsync([
+          {
+            type: 'insert',
+            table: 'stageRecords',
+            record: {
+              batchId: batchId,
+              stage: oldStage,
+              inputQty: targetQty,
+              outputQty: targetQty,
+              lossQty: 0,
+              movedFrom: oldStage,
+              movedTo: newStage,
+              date: dateStr,
+              recordedBy: session?.userId,
+              notes: `changed via batch by admin`
+            }
+          },
+          {
+            type: 'update',
+            table: 'batches',
+            id: batchId,
+            expectedStage: oldStage,
+            changes: {
+              currentStage: newStage,
+              status: status,
+              remainingQty: targetQty
+            }
+          }
+        ]);
       } else {
-        DB.Batches.update(batchId, { currentStage: newStage, status: status });
+        await DB.Batches.updateAsync(batchId, { currentStage: newStage, status: status });
       }
       showToast('Batch stage updated successfully', 'success');
-      
-      const searchInput = document.getElementById('admin-batch-search');
-      filterAdminBatches(searchInput ? searchInput.value : '');
+      refreshBatchTable();
     } catch (e) {
       console.error(e);
       showToast('Failed to update stage: ' + e.message, 'error');
@@ -1856,6 +1873,6 @@ const AdminModule = (() => {
     }
   }
 
-  return { render, openAddUser, editUser, saveUser, toggleUser, onRoleChange, toggleCategoryPerms, toggleAllPerms, openAddSub, editSub, saveSub, toggleSub, openAddVendor, editVendor, saveVendor, toggleVendor, openAddOp, editOp, saveOp, toggleOp, openAddInspector, editInspector, saveInspector, toggleInspector, clearTransactionData, toggleDatabaseMode, triggerBackupExport, triggerBackupImport, triggerBackupImportLive, viewTaskDetails, openCreateTask, createTask, filterAdminBatches, saveBatchStage, changeBatchPage, deepScanStageMismatches, syncSingleBatchStage, syncAllMismatchedStages, filterAuditCategory, filterAuditSearch, getAuditProdAgeConfig, saveAuditProdAgeConfig, saveAuditProdAgeConfigFromUi, syncMissingBatchesStatus };
+  return { render, openAddUser, editUser, saveUser, toggleUser, onRoleChange, toggleCategoryPerms, toggleAllPerms, openAddSub, editSub, saveSub, toggleSub, openAddVendor, editVendor, saveVendor, toggleVendor, openAddOp, editOp, saveOp, toggleOp, openAddInspector, editInspector, saveInspector, toggleInspector, clearTransactionData, toggleDatabaseMode, triggerBackupExport, triggerBackupImport, triggerBackupImportLive, viewTaskDetails, openCreateTask, createTask, filterAdminBatches, refreshBatchTable, saveBatchStage, changeBatchPage, deepScanStageMismatches, syncSingleBatchStage, syncAllMismatchedStages, filterAuditCategory, filterAuditSearch, getAuditProdAgeConfig, saveAuditProdAgeConfig, saveAuditProdAgeConfigFromUi, syncMissingBatchesStatus };
 })();
 

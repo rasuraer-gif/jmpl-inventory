@@ -602,7 +602,7 @@ const VisualModule = (() => {
       document.getElementById('vis-defect-others').value = String(lossQty);
     }
   }
-  function process() {
+  async function process() {
     try {
       const batchId = document.getElementById('vis-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -664,71 +664,84 @@ const VisualModule = (() => {
         }
       }
       const remainingQty = Math.max(0, (_activeBatch.initialQty || 0) - totalDeducted);
-
-      DB.Batches.update(_activeBatch.id, {
-        initialQty: remainingQty,
-        status: remainingQty === 0 ? 'completed' : 'active',
-        completedAt: remainingQty === 0 ? new Date().toISOString() : null
-      });
-
-      const subBatch = DB.Batches.insert({
-        batchNo: subBatchNo,
-        partId: _activeBatch.partId,
-        partNo: _activeBatch.partNo,
-        jmrefNo: _activeBatch.jmrefNo,
-        description: _activeBatch.description,
-        currentStage: destination,
-        status: outputQty === 0 ? 'completed' : 'active',
-        completedAt: outputQty === 0 ? new Date().toISOString() : null,
-        initialQty: outputQty,
-        trNo,
-        shift,
-        productionType: typeVal,
-        pressNo,
-        productionDate: dateVal,
-        createdAt: new Date().toISOString(),
-        notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
-      });
-
-      // Trigger barcode print label for the sub-batch
-      if (outputQty > 0) {
-        setTimeout(() => {
-          const confirmPrint = confirm(`Would you like to print the label for the new sub-batch: ${subBatchNo}?`);
-          if (confirmPrint) {
-            window.printBarcode(subBatch.id);
-          }
-        }, 500);
-      }
-
+      const subBatchId = DB.genId();
       const stageLossQty = totalDeducted - outputQty;
+      let createdStockRepId = null;
+      let createdStockRepNo = null;
 
-      DB.StageRecords.insert({
-        batchId: subBatch.id,
-        stage: 'visual',
-        inputQty: totalDeducted,
-        outputQty: outputQty,
-        lossQty: stageLossQty,
-        reprocessQty: finalReprocessQty,
-        reprocessDestination: finalReprocessQty > 0 ? reprocessDestination : '',
-        vendorId: finalVendorId,
-        inspectorName,
-        movedTo: destination,
-        movedFrom: 'visual',
-        date: dateStr,
-        recordedBy: session?.userId,
-        notes: notes,
-        iterationNo: batch?.recheckIteration||null
-      });
+      const splitOps = [
+        {
+          type: 'update',
+          table: 'batches',
+          id: _activeBatch.id,
+          expectedStage: 'visual',
+          expectedStatus: 'active',
+          changes: {
+            initialQty: remainingQty,
+            status: remainingQty === 0 ? 'completed' : 'active',
+            completedAt: remainingQty === 0 ? new Date().toISOString() : null
+          }
+        },
+        {
+          type: 'insert',
+          table: 'batches',
+          id: subBatchId,
+          checkCloudDuplicate: true,
+          record: {
+            batchNo: subBatchNo,
+            partId: _activeBatch.partId,
+            partNo: _activeBatch.partNo,
+            jmrefNo: _activeBatch.jmrefNo,
+            description: _activeBatch.description,
+            currentStage: destination,
+            status: outputQty === 0 ? 'completed' : 'active',
+            completedAt: outputQty === 0 ? new Date().toISOString() : null,
+            initialQty: outputQty,
+            trNo,
+            shift,
+            productionType: typeVal,
+            pressNo,
+            productionDate: dateVal,
+            createdAt: new Date().toISOString(),
+            notes: 'Sub-batch created from Stock Upload pool batch: ' + _activeBatch.batchNo
+          }
+        },
+        {
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId: subBatchId,
+            stage: 'visual',
+            inputQty: totalDeducted,
+            outputQty: outputQty,
+            lossQty: stageLossQty,
+            reprocessQty: finalReprocessQty,
+            reprocessDestination: finalReprocessQty > 0 ? reprocessDestination : '',
+            vendorId: finalVendorId,
+            inspectorName,
+            movedTo: destination,
+            movedFrom: 'visual',
+            date: dateStr,
+            recordedBy: session?.userId,
+            notes: notes,
+            iterationNo: batch?.recheckIteration||null
+          }
+        }
+      ];
 
       if (stageLossQty > 0) {
-        DB.LossTracker.insert({
-          batchId: subBatch.id,
-          stage: 'visual',
-          lossQty: stageLossQty,
-          date: dateStr,
-          jmrefNo: _activeBatch.jmrefNo,
-          partNo: _activeBatch.partNo,
-          iterationNo: batch?.recheckIteration||null
+        splitOps.push({
+          type: 'insert',
+          table: 'lossTracker',
+          record: {
+            batchId: subBatchId,
+            stage: 'visual',
+            lossQty: stageLossQty,
+            date: dateStr,
+            jmrefNo: _activeBatch.jmrefNo,
+            partNo: _activeBatch.partNo,
+            iterationNo: batch?.recheckIteration||null
+          }
         });
       }
 
@@ -740,53 +753,78 @@ const VisualModule = (() => {
           counter++;
           repBatchNo = baseBatchNo + '-' + counter;
         }
-        const repBatch = DB.Batches.insert({
-          batchNo: repBatchNo,
-          partId: _activeBatch.partId,
-          partNo: _activeBatch.partNo,
-          jmrefNo: _activeBatch.jmrefNo,
-          description: _activeBatch.description,
-          currentStage: reprocessDestination,
-          status: 'active',
-          initialQty: finalReprocessQty,
-          currentQty: finalReprocessQty,
-          remainingQty: finalReprocessQty,
-          mouldNo: _activeBatch.mouldNo ?? null,
-          internalBatchNo: (typeof DB !== 'undefined' && DB.Batches?.nextInternalBatchNo) ? DB.Batches.nextInternalBatchNo() : undefined,
-          productionDate: _activeBatch.productionDate || '',
-          compoundCode: _activeBatch.compoundCode || '',
-          rawMaterialBatchNo: _activeBatch.rawMaterialBatchNo || '',
-          pressNo: _activeBatch.pressNo || '',
-          shift: _activeBatch.shift || '',
-          trNo: _activeBatch.trNo || '',
-          productionType: _activeBatch.productionType || 'inhouse',
-          isReprocess: true,
-          reprocessDestination: reprocessDestination,
-          vendorId: finalVendorId || '',
-          parentBatchId: _activeBatch.id,
-          parentBatchNo: _activeBatch.batchNo,
-          createdAt: new Date().toISOString(),
-          notes: `Reprocess batch created from stock upload batch ${_activeBatch.batchNo}. Target: ${reprocessDestination}`
+        createdStockRepId = DB.genId();
+        createdStockRepNo = repBatchNo;
+        splitOps.push({
+          type: 'insert',
+          table: 'batches',
+          id: createdStockRepId,
+          checkCloudDuplicate: true,
+          record: {
+            batchNo: repBatchNo,
+            partId: _activeBatch.partId,
+            partNo: _activeBatch.partNo,
+            jmrefNo: _activeBatch.jmrefNo,
+            description: _activeBatch.description,
+            currentStage: reprocessDestination,
+            status: 'active',
+            initialQty: finalReprocessQty,
+            currentQty: finalReprocessQty,
+            remainingQty: finalReprocessQty,
+            mouldNo: _activeBatch.mouldNo ?? null,
+            internalBatchNo: (typeof DB !== 'undefined' && DB.Batches?.nextInternalBatchNo) ? DB.Batches.nextInternalBatchNo() : undefined,
+            productionDate: _activeBatch.productionDate || '',
+            compoundCode: _activeBatch.compoundCode || '',
+            rawMaterialBatchNo: _activeBatch.rawMaterialBatchNo || '',
+            pressNo: _activeBatch.pressNo || '',
+            shift: _activeBatch.shift || '',
+            trNo: _activeBatch.trNo || '',
+            productionType: _activeBatch.productionType || 'inhouse',
+            isReprocess: true,
+            reprocessDestination: reprocessDestination,
+            vendorId: finalVendorId || '',
+            parentBatchId: _activeBatch.id,
+            parentBatchNo: _activeBatch.batchNo,
+            createdAt: new Date().toISOString(),
+            notes: `Reprocess batch created from stock upload batch ${_activeBatch.batchNo}. Target: ${reprocessDestination}`
+          }
         });
-
-        DB.StageRecords.insert({
-          batchId: repBatch.id,
-          stage: 'visual',
-          inputQty: finalReprocessQty,
-          outputQty: finalReprocessQty,
-          lossQty: 0,
-          vendorId: finalVendorId || '',
-          movedTo: reprocessDestination,
-          movedFrom: 'visual',
-          date: dateStr,
-          recordedBy: session?.userId,
-          notes: `Reprocess batch created from stock upload batch ${_activeBatch.batchNo}. Target: ${reprocessDestination}`
+        splitOps.push({
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId: createdStockRepId,
+            stage: 'visual',
+            inputQty: finalReprocessQty,
+            outputQty: finalReprocessQty,
+            lossQty: 0,
+            vendorId: finalVendorId || '',
+            movedTo: reprocessDestination,
+            movedFrom: 'visual',
+            date: dateStr,
+            recordedBy: session?.userId,
+            notes: `Reprocess batch created from stock upload batch ${_activeBatch.batchNo}. Target: ${reprocessDestination}`
+          }
         });
+      }
 
+      await DB.commitBatchAsync(splitOps);
+
+      // Trigger barcode print label for the sub-batch
+      if (outputQty > 0) {
         setTimeout(() => {
-          const confirmPrint = confirm(`Reprocess batch ${repBatchNo} created. Would you like to print its barcode label?`);
+          const confirmPrint = confirm(`Would you like to print the label for the new sub-batch: ${subBatchNo}?`);
           if (confirmPrint) {
-            window.printBarcode(repBatch.id);
+            window.printBarcode(subBatchId);
+          }
+        }, 500);
+      }
+
+      if (createdStockRepId) {
+        setTimeout(() => {
+          const confirmPrint = confirm(`Reprocess batch ${createdStockRepNo} created. Would you like to print its barcode label?`);
+          if (confirmPrint) {
+            window.printBarcode(createdStockRepId);
           }
         }, 1200);
       }
@@ -833,38 +871,50 @@ const VisualModule = (() => {
       defectReason = parts.join(', ');
     }
 
-    DB.StageRecords.insert({
-      batchId,
-      stage: 'visual',
-      inputQty: _visInputQty,
-      outputQty,
-      lossQty,
-      reprocessQty: finalReprocessQty,
-      reprocessDestination: finalReprocessQty > 0 ? reprocessDestination : '',
-      vendorId: finalVendorId,
-      inspectorName,
-      movedTo: destination,
-      movedFrom: 'visual',
-      date: dateStr,
-      recordedBy: session?.userId,
-      notes: notes,
-      iterationNo: batch?.recheckIteration||null,
-      defectBreakdown: lossQty > 0 ? { airTraps, flash, mould, dim, others } : null
-    });
+    const visOps = [
+      {
+        type: 'insert',
+        table: 'stageRecords',
+        record: {
+          batchId,
+          stage: 'visual',
+          inputQty: _visInputQty,
+          outputQty,
+          lossQty,
+          reprocessQty: finalReprocessQty,
+          reprocessDestination: finalReprocessQty > 0 ? reprocessDestination : '',
+          vendorId: finalVendorId,
+          inspectorName,
+          movedTo: destination,
+          movedFrom: 'visual',
+          date: dateStr,
+          recordedBy: session?.userId,
+          notes: notes,
+          iterationNo: batch?.recheckIteration||null,
+          defectBreakdown: lossQty > 0 ? { airTraps, flash, mould, dim, others } : null
+        }
+      }
+    ];
 
     if (lossQty > 0) {
-      DB.LossTracker.insert({
-        batchId,
-        stage: 'visual',
-        lossQty,
-        date: dateStr,
-        jmrefNo: batch?.jmrefNo,
-        partNo: batch?.partNo,
-        iterationNo: batch?.recheckIteration||null,
-        reason: defectReason || 'Visual Inspection reject'
+      visOps.push({
+        type: 'insert',
+        table: 'lossTracker',
+        record: {
+          batchId,
+          stage: 'visual',
+          lossQty,
+          date: dateStr,
+          jmrefNo: batch?.jmrefNo,
+          partNo: batch?.partNo,
+          iterationNo: batch?.recheckIteration||null,
+          reason: defectReason || 'Visual Inspection reject'
+        }
       });
     }
 
+    let createdRepBatchId = null;
+    let createdRepBatchNo = '';
     if (finalReprocessQty > 0) {
       let baseBatchNo = batch.batchNo + '-REP';
       let repBatchNo = baseBatchNo;
@@ -873,69 +923,107 @@ const VisualModule = (() => {
         counter++;
         repBatchNo = baseBatchNo + '-' + counter;
       }
-      const repBatch = DB.Batches.insert({
-        batchNo: repBatchNo,
-        partId: batch.partId,
-        partNo: batch.partNo,
-        jmrefNo: batch.jmrefNo,
-        description: batch.description,
-        currentStage: reprocessDestination,
-        status: 'active',
-        initialQty: finalReprocessQty,
-        currentQty: finalReprocessQty,
-        remainingQty: finalReprocessQty,
-        mouldNo: batch.mouldNo ?? null,
-        internalBatchNo: (typeof DB !== 'undefined' && DB.Batches?.nextInternalBatchNo) ? DB.Batches.nextInternalBatchNo() : undefined,
-        productionDate: batch.productionDate || '',
-        compoundCode: batch.compoundCode || '',
-        rawMaterialBatchNo: batch.rawMaterialBatchNo || '',
-        pressNo: batch.pressNo || '',
-        shift: batch.shift || '',
-        trNo: batch.trNo || '',
-        productionType: batch.productionType || 'inhouse',
-        isReprocess: true,
-        reprocessDestination: reprocessDestination,
-        vendorId: finalVendorId || '',
-        parentBatchId: batch.id,
-        parentBatchNo: batch.batchNo,
-        createdAt: new Date().toISOString(),
-        notes: `Reprocess batch created from batch ${batch.batchNo}. Target: ${reprocessDestination}`
+      createdRepBatchNo = repBatchNo;
+      createdRepBatchId = DB.genId();
+      const repInternalNo = (typeof DB !== 'undefined' && DB.Batches?.nextInternalBatchNo) ? DB.Batches.nextInternalBatchNo() : undefined;
+
+      visOps.push({
+        type: 'insert',
+        table: 'batches',
+        id: createdRepBatchId,
+        record: {
+          batchNo: repBatchNo,
+          partId: batch.partId,
+          partNo: batch.partNo,
+          jmrefNo: batch.jmrefNo,
+          description: batch.description,
+          currentStage: reprocessDestination,
+          status: 'active',
+          initialQty: finalReprocessQty,
+          currentQty: finalReprocessQty,
+          remainingQty: finalReprocessQty,
+          isArchived: false,
+          mouldNo: batch.mouldNo ?? null,
+          internalBatchNo: repInternalNo,
+          productionDate: batch.productionDate || '',
+          compoundCode: batch.compoundCode || '',
+          rawMaterialBatchNo: batch.rawMaterialBatchNo || '',
+          pressNo: batch.pressNo || '',
+          shift: batch.shift || '',
+          trNo: batch.trNo || '',
+          productionType: batch.productionType || 'inhouse',
+          isReprocess: true,
+          reprocessDestination: reprocessDestination,
+          vendorId: finalVendorId || '',
+          parentBatchId: batch.id,
+          parentBatchNo: batch.batchNo,
+          createdAt: new Date().toISOString(),
+          notes: `Reprocess batch created from batch ${batch.batchNo}. Target: ${reprocessDestination}`
+        }
       });
 
-      DB.StageRecords.insert({
-        batchId: repBatch.id,
-        stage: 'visual',
-        inputQty: finalReprocessQty,
-        outputQty: finalReprocessQty,
-        lossQty: 0,
-        vendorId: finalVendorId || '',
-        movedTo: reprocessDestination,
-        movedFrom: 'visual',
-        date: dateStr,
-        recordedBy: session?.userId,
-        notes: `Reprocess batch created from batch ${batch.batchNo}. Target: ${reprocessDestination}`
+      visOps.push({
+        type: 'insert',
+        table: 'stageRecords',
+        record: {
+          batchId: createdRepBatchId,
+          stage: 'visual',
+          inputQty: finalReprocessQty,
+          outputQty: finalReprocessQty,
+          lossQty: 0,
+          vendorId: finalVendorId || '',
+          movedTo: reprocessDestination,
+          movedFrom: 'visual',
+          date: dateStr,
+          recordedBy: session?.userId,
+          notes: `Reprocess batch created from batch ${batch.batchNo}. Target: ${reprocessDestination}`
+        }
       });
+    }
 
+    if (outputQty === 0) {
+      visOps.push({
+        type: 'update',
+        table: 'batches',
+        id: batchId,
+        expectedStage: 'visual',
+        expectedStatus: 'active',
+        changes: {
+          status: 'completed',
+          initialQty: 0,
+          currentQty: 0,
+          remainingQty: 0,
+          completedAt: new Date().toISOString()
+        }
+      });
+    } else {
+      visOps.push({
+        type: 'update',
+        table: 'batches',
+        id: batchId,
+        expectedStage: 'visual',
+        expectedStatus: 'active',
+        changes: { currentStage:destination, initialQty: outputQty, currentQty: outputQty, remainingQty: outputQty }
+      });
+    }
+
+    await DB.commitBatchAsync(visOps);
+
+    if (createdRepBatchId) {
+      const printId = createdRepBatchId;
+      const printNo = createdRepBatchNo;
       setTimeout(() => {
-        const confirmPrint = confirm(`Reprocess batch ${repBatchNo} created. Would you like to print its barcode label?`);
+        const confirmPrint = confirm(`Reprocess batch ${printNo} created. Would you like to print its barcode label?`);
         if (confirmPrint) {
-          window.printBarcode(repBatch.id);
+          window.printBarcode(printId);
         }
       }, 1200);
     }
 
     if (outputQty === 0) {
-      DB.Batches.update(batchId, { 
-        status: 'completed', 
-        initialQty: 0,
-        currentQty: 0,
-        remainingQty: 0,
-        completedAt: new Date().toISOString()
-      });
       document.getElementById('vis-process-modal').classList.add('hidden');
       showToast('Batch fully depleted and reprocess batch created', 'success');
     } else {
-      DB.Batches.update(batchId, { currentStage:destination, initialQty: outputQty, currentQty: outputQty, remainingQty: outputQty });
       document.getElementById('vis-process-modal').classList.add('hidden');
       showToast('Batch moved to ' + (STAGE_LABELS[destination] || destination), 'success');
     }
@@ -956,16 +1044,23 @@ const VisualModule = (() => {
     document.getElementById('vis-reject-reason').value = '';
     document.getElementById('vis-reject-modal').classList.remove('hidden');
   }
-  function rejectBatch() {
-    const batchId = document.getElementById('vis-reject-id').value;
-    const reason = document.getElementById('vis-reject-reason').value.trim();
-    const session = Auth.getSession();
-    const batch = DB.Batches.find(batchId) || {};
-    DB.RejectionTracker.insert({ batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'visual', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session?.userId });
-    DB.Batches.update(batchId, { status:'rejected' });
-    document.getElementById('vis-reject-modal').classList.add('hidden');
-    showToast('Batch rejected', 'success');
-    render();
+  async function rejectBatch() {
+    try {
+      const batchId = document.getElementById('vis-reject-id').value;
+      const reason = document.getElementById('vis-reject-reason').value.trim();
+      const session = Auth.getSession();
+      const batch = DB.Batches.find(batchId) || {};
+      await DB.commitBatchAsync([
+        { type: 'insert', table: 'rejectionTracker', record: { batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'visual', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session?.userId } },
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'visual', expectedStatus: 'active', changes: { status:'rejected' } }
+      ]);
+      document.getElementById('vis-reject-modal').classList.add('hidden');
+      showToast('Batch rejected', 'success');
+      render();
+    } catch (err) {
+      console.error("Visual reject error:", err);
+      showToast("Could not reject batch online: " + (err.message || err), "error");
+    }
   }
   document.addEventListener('click', e => {
     const list = document.getElementById('vis-inspector-dropdown');

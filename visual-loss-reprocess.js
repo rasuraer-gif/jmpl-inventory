@@ -1227,59 +1227,69 @@ const VisualLossReprocessModule = (() => {
 
       // 1. Generate unique LREP Batch Number replacing REP with LREP
       const lrepBatchNo = generateLossReprocessBatchNo(parentBatch.batchNo);
+      const lrepBatchId = DB.genId();
 
-      // 2. Insert the new active LREP reprocess batch into DB.Batches
-      const lrepBatch = DB.Batches.insert({
-        batchNo: lrepBatchNo,
-        partId: parentBatch.partId,
-        partNo: parentBatch.partNo,
-        jmrefNo: parentBatch.jmrefNo,
-        description: parentBatch.description,
-        currentStage: targetStage,
-        status: 'active',
-        initialQty: reprocessQty,
-        currentQty: reprocessQty,
-        remainingQty: reprocessQty,
-        mouldNo: parentBatch.mouldNo ?? null,
-        internalBatchNo: (typeof DB !== 'undefined' && DB.Batches?.nextInternalBatchNo) ? DB.Batches.nextInternalBatchNo() : undefined,
-        productionDate: parentBatch.productionDate || '',
-        compoundCode: parentBatch.compoundCode || '',
-        rawMaterialBatchNo: parentBatch.rawMaterialBatchNo || '',
-        pressNo: parentBatch.pressNo || '',
-        shift: parentBatch.shift || '',
-        trNo: parentBatch.trNo || '',
-        productionType: parentBatch.productionType || 'inhouse',
-        isReprocess: true,
-        isLossReprocess: true, // Special tag designating creation from loss quantity
-        reprocessDestination: targetStage,
-        vendorId: vendorId || '',
-        parentBatchId: parentBatch.id,
-        parentBatchNo: parentBatch.batchNo,
-        lossRecoveredFromStage: 'visual',
-        lossRecoveredQty: reprocessQty,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        notes: `Loss Reprocess batch created from Visual Loss of ${parentBatch.batchNo}. Target: ${STAGE_LABELS[targetStage] || targetStage}.${notes ? ' Remarks: ' + notes : ''}`
-      });
-
-      // 3. Insert StageRecord for the new LREP batch (moving from visual to targetStage)
-      DB.StageRecords.insert({
-        batchId: lrepBatch.id,
-        stage: 'visual',
-        inputQty: reprocessQty,
-        outputQty: reprocessQty,
-        lossQty: 0,
-        reprocessQty: reprocessQty,
-        vendorId: vendorId || '',
-        movedTo: targetStage,
-        movedFrom: 'visual',
-        date: dateStr,
-        createdAt: nowIso,
-        recordedBy: session?.userId,
-        recordedByName: currentUserName,
-        actionType: 'loss-reprocess',
-        notes: `Reprocess batch generated from Visual Loss of parent ${parentBatch.batchNo}. Target: ${STAGE_LABELS[targetStage] || targetStage}`
-      });
+      const lrepOps = [
+        {
+          type: 'insert',
+          table: 'batches',
+          id: lrepBatchId,
+          checkCloudDuplicate: true,
+          record: {
+            batchNo: lrepBatchNo,
+            partId: parentBatch.partId,
+            partNo: parentBatch.partNo,
+            jmrefNo: parentBatch.jmrefNo,
+            description: parentBatch.description,
+            currentStage: targetStage,
+            status: 'active',
+            initialQty: reprocessQty,
+            currentQty: reprocessQty,
+            remainingQty: reprocessQty,
+            mouldNo: parentBatch.mouldNo ?? null,
+            internalBatchNo: (typeof DB !== 'undefined' && DB.Batches?.nextInternalBatchNo) ? DB.Batches.nextInternalBatchNo() : undefined,
+            productionDate: parentBatch.productionDate || '',
+            compoundCode: parentBatch.compoundCode || '',
+            rawMaterialBatchNo: parentBatch.rawMaterialBatchNo || '',
+            pressNo: parentBatch.pressNo || '',
+            shift: parentBatch.shift || '',
+            trNo: parentBatch.trNo || '',
+            productionType: parentBatch.productionType || 'inhouse',
+            isReprocess: true,
+            isLossReprocess: true,
+            reprocessDestination: targetStage,
+            vendorId: vendorId || '',
+            parentBatchId: parentBatch.id,
+            parentBatchNo: parentBatch.batchNo,
+            lossRecoveredFromStage: 'visual',
+            lossRecoveredQty: reprocessQty,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            notes: `Loss Reprocess batch created from Visual Loss of ${parentBatch.batchNo}. Target: ${STAGE_LABELS[targetStage] || targetStage}.${notes ? ' Remarks: ' + notes : ''}`
+          }
+        },
+        {
+          type: 'insert',
+          table: 'stageRecords',
+          record: {
+            batchId: lrepBatchId,
+            stage: 'visual',
+            inputQty: reprocessQty,
+            outputQty: reprocessQty,
+            lossQty: 0,
+            reprocessQty: reprocessQty,
+            vendorId: vendorId || '',
+            movedTo: targetStage,
+            movedFrom: 'visual',
+            date: dateStr,
+            createdAt: nowIso,
+            recordedBy: session?.userId,
+            recordedByName: currentUserName,
+            actionType: 'loss-reprocess',
+            notes: `Reprocess batch generated from Visual Loss of parent ${parentBatch.batchNo}. Target: ${STAGE_LABELS[targetStage] || targetStage}`
+          }
+        }
+      ];
 
       // 4. Update the Parent Batch's Visual Stage Record (reducing lossQty, increasing reprocessQty)
       const allParentRecs = DB.StageRecords.byBatch ? DB.StageRecords.byBatch(parentBatch.id) : [];
@@ -1290,11 +1300,16 @@ const VisualLossReprocessModule = (() => {
         const addNote = `Moved ${formatNum(reprocessQty)} pcs to Loss Reprocess (${lrepBatchNo})`;
         const newNotes = parentVisRec.notes ? `${parentVisRec.notes} | ${addNote}` : addNote;
 
-        DB.StageRecords.update(parentVisRec.id, {
-          lossQty: updatedLoss,
-          reprocessQty: updatedRep,
-          notes: newNotes,
-          updatedAt: nowIso
+        lrepOps.push({
+          type: 'update',
+          table: 'stageRecords',
+          id: parentVisRec.id,
+          changes: {
+            lossQty: updatedLoss,
+            reprocessQty: updatedRep,
+            notes: newNotes,
+            updatedAt: nowIso
+          }
         });
       }
 
@@ -1306,24 +1321,35 @@ const VisualLossReprocessModule = (() => {
         const addNote = `Reduced by ${formatNum(reprocessQty)} pcs for Loss Reprocess (${lrepBatchNo})`;
         const newNotes = parentLossRec.notes ? `${parentLossRec.notes} | ${addNote}` : addNote;
 
-        DB.LossTracker.update(parentLossRec.id, {
-          lossQty: updatedLoss,
-          notes: newNotes,
-          updatedAt: nowIso
+        lrepOps.push({
+          type: 'update',
+          table: 'lossTracker',
+          id: parentLossRec.id,
+          changes: {
+            lossQty: updatedLoss,
+            notes: newNotes,
+            updatedAt: nowIso
+          }
         });
       }
 
       // 6. Log in AuditLogs for traceability
-      if (DB.AuditLogs && typeof DB.AuditLogs.insert === 'function') {
-        DB.AuditLogs.insert({
-          timestamp: nowIso,
-          userId: session?.userId,
-          username: currentUserName,
-          action: 'LOSS_REPROCESS_CREATED',
-          category: 'system',
-          details: `Created LREP batch ${lrepBatchNo} (${formatNum(reprocessQty)} pcs ➔ ${STAGE_LABELS[targetStage] || targetStage}) from Visual Loss of ${parentBatch.batchNo}`
+      if (DB.AuditLogs) {
+        lrepOps.push({
+          type: 'insert',
+          table: 'auditLogs',
+          record: {
+            timestamp: nowIso,
+            userId: session?.userId,
+            username: currentUserName,
+            action: 'LOSS_REPROCESS_CREATED',
+            category: 'system',
+            details: `Created LREP batch ${lrepBatchNo} (${formatNum(reprocessQty)} pcs ➔ ${STAGE_LABELS[targetStage] || targetStage}) from Visual Loss of ${parentBatch.batchNo}`
+          }
         });
       }
+
+      const [lrepBatch] = await DB.commitBatchAsync(lrepOps);
 
       showToast(`✅ Created LREP Batch ${lrepBatchNo} with ${formatNum(reprocessQty)} pcs sent to ${STAGE_LABELS[targetStage] || targetStage}!`, 'success');
 
