@@ -275,28 +275,54 @@ const StockAuditModule = (() => {
   }
 
   // ── Calculate Expected In-Scope Batches for a Session ─────
+  function isBatchInSessionScope(b, scope, sessionRecord) {
+    if (!b) return false;
+    if (scope === 'all') {
+      return !!sessionRecord || b.status === 'active' || b.currentStage === 'store' || b.status === 'completed';
+    }
+    if (sessionRecord && sessionRecord.expectedStage) {
+      return sessionRecord.expectedStage === scope;
+    }
+    if (scope === 'store') {
+      return b.currentStage === 'store' || b.status === 'completed';
+    }
+    return b.currentStage === scope && b.status === 'active';
+  }
+
   function getSessionExpectedBatches(session) {
     if (!session) return [];
 
-    // 1. If closed/finalized session has a frozen snapshot, ALWAYS return the frozen snapshot
+    const scope = session.stageScope || 'all';
+    const records = DB.AuditRecords.bySession(session.id);
+    const recByBatchId = new Map();
+    const recByBatchNo = new Map();
+    records.forEach(r => {
+      if (r.batchId) recByBatchId.set(r.batchId, r);
+      const clean = (r.batchNo || '').trim().toLowerCase();
+      if (clean) recByBatchNo.set(clean, r);
+    });
+
+    // 1. If closed/finalized session has a frozen snapshot, return in-scope entries from the frozen snapshot
     if (session.status === 'completed' && Array.isArray(session.snapshotExpectedBatches) && session.snapshotExpectedBatches.length > 0) {
-      return session.snapshotExpectedBatches;
+      if (scope === 'all') return session.snapshotExpectedBatches;
+      return session.snapshotExpectedBatches.filter(b => {
+        if (!b) return false;
+        const clean = (b.batchNo || '').trim().toLowerCase();
+        const rec = recByBatchId.get(b.id) || (clean ? recByBatchNo.get(clean) : null);
+        return isBatchInSessionScope(b, scope, rec);
+      });
     }
 
     const allBatches = DB.Batches.all();
-    const records = DB.AuditRecords.bySession(session.id);
-    const verifiedBatchIds = new Set(records.map(r => r.batchId).filter(Boolean));
-    const verifiedBatchNos = new Set(records.map(r => (r.batchNo || '').trim().toLowerCase()));
-
-    const scope = session.stageScope || 'all';
     const cutoff = session.completedAt || null;
     const cutoffDate = (cutoff || session.startedAt || '').slice(0, 10);
 
     return allBatches.filter(b => {
       if (!b) return false;
 
-      // Always include batches that were actually scanned/verified in this session
-      const isVerified = verifiedBatchIds.has(b.id) || verifiedBatchNos.has((b.batchNo || '').trim().toLowerCase());
+      const clean = (b.batchNo || '').trim().toLowerCase();
+      const rec = recByBatchId.get(b.id) || (clean ? recByBatchNo.get(clean) : null);
+      const isVerified = !!rec;
 
       // If session is completed, strictly exclude any new batches created after completedAt
       if (!isVerified && session.status === 'completed' && cutoff) {
@@ -304,24 +330,27 @@ const StockAuditModule = (() => {
         if (b.productionDate && cutoffDate && b.productionDate > cutoffDate) return false;
       }
 
-      // If session is in progress, exclude batches produced after the audit date unless scanned
+      // If session is in progress, exclude batches produced after the audit date unless verified in-scope
       if (!isVerified && session.status === 'in_progress' && session.startedAt && cutoffDate) {
         if (b.productionDate && b.productionDate > cutoffDate) return false;
       }
 
-      // Filter archived batches unless verified in this audit
+      // Filter archived batches unless verified in-scope in this audit
       if (b.isArchived && !isVerified) return false;
 
-      if (isVerified) return true;
-
-      if (scope === 'all') {
-        return b.status === 'active' || b.currentStage === 'store' || b.status === 'completed';
-      } else if (scope === 'store') {
-        return b.currentStage === 'store' || b.status === 'completed';
-      } else {
-        return b.currentStage === scope && b.status === 'active';
-      }
+      return isBatchInSessionScope(b, scope, rec);
     });
+  }
+
+  function formatAuditProgressText(session, metrics) {
+    const scope = (session && session.stageScope) || 'all';
+    const inStageVerified = metrics.inScopeVerified != null
+      ? metrics.inScopeVerified
+      : Math.max(0, Number(metrics.expectedBatches || 0) - Number(metrics.missingBatches || 0));
+    const extraOutOfStage = (scope !== 'all' && metrics.verifiedBatches > inStageVerified)
+      ? ` (+${metrics.verifiedBatches - inStageVerified} other stage)`
+      : '';
+    return `${scope === 'all' ? metrics.verifiedBatches : inStageVerified} of ${metrics.expectedBatches} Batches Verified (${metrics.pctComplete}%)${extraOutOfStage}`;
   }
 
   // ── Compute Audit Stats for Active Session (High Performance O(1) Cache) ──
@@ -330,10 +359,18 @@ const StockAuditModule = (() => {
 
     // If session is completed and has recorded metrics, return them directly unless forcing recompute
     if (session.status === 'completed' && session.metrics && !forceRecompute) {
-      return {
+      const mSnap = {
         ...session.metrics,
         missingList: session.snapshotMissingList || session.metrics.missingList || []
       };
+      if ((session.stageScope || 'all') !== 'all' && Array.isArray(session.snapshotExpectedBatches) && session.snapshotExpectedBatches.length > 0) {
+        const scopedExp = getSessionExpectedBatches(session);
+        mSnap.expectedBatches = scopedExp.length;
+        mSnap.expectedQty = scopedExp.reduce((s, b) => s + Number(b.expectedQty != null ? b.expectedQty : (b.initialQty || 0)), 0);
+        const inScopeVerified = Math.max(0, mSnap.expectedBatches - Number(mSnap.missingBatches || 0));
+        mSnap.pctComplete = Math.min(100, Math.round((inScopeVerified / (mSnap.expectedBatches || 1)) * 100));
+      }
+      return mSnap;
     }
 
     let sessionCache = cachedExpectedBatchesBySession[session.id];
@@ -408,7 +445,8 @@ const StockAuditModule = (() => {
     }
 
     const totalTarget = expectedBatches.length || 1;
-    const pctComplete = Math.min(100, Math.round((verifiedBatches / totalTarget) * 100));
+    const inScopeVerified = Math.max(0, expectedBatches.length - missingBatches);
+    const pctComplete = Math.min(100, Math.round((inScopeVerified / totalTarget) * 100));
 
     const metrics = {
       expectedBatches: expectedBatches.length,
@@ -423,6 +461,7 @@ const StockAuditModule = (() => {
       netVarianceQty,
       netVarianceValue,
       pctComplete,
+      inScopeVerified,
       missingList
     };
 
@@ -468,16 +507,14 @@ const StockAuditModule = (() => {
 
     if (!prevRecord) {
       m.verifiedBatches += 1;
-      m.missingBatches = Math.max(0, m.missingBatches - 1);
-      const expQty = Number(recordObj.expectedQty || 0);
-      m.missingQty = Math.max(0, m.missingQty - expQty);
-
-      if (m.missingList && m.missingList.length > 0) {
-        const cleanNo = (recordObj.batchNo || '').trim().toLowerCase();
-        const mIdx = m.missingList.findIndex(b => b.id === recordObj.batchId || (b.batchNo && b.batchNo.trim().toLowerCase() === cleanNo));
-        if (mIdx !== -1) {
-          m.missingList.splice(mIdx, 1);
-        }
+      const cleanNo = (recordObj.batchNo || '').trim().toLowerCase();
+      const mIdx = (m.missingList || []).findIndex(b => b.id === recordObj.batchId || (b.batchNo && b.batchNo.trim().toLowerCase() === cleanNo));
+      if (mIdx !== -1) {
+        const removedItem = m.missingList[mIdx];
+        const expQty = Number(recordObj.expectedQty != null ? recordObj.expectedQty : (removedItem && removedItem.expectedQty) || 0);
+        m.missingList.splice(mIdx, 1);
+        m.missingBatches = Math.max(0, m.missingBatches - 1);
+        m.missingQty = Math.max(0, m.missingQty - expQty);
       }
     } else {
       if (prevRecord.verificationStatus === 'verified_match') m.exactMatches = Math.max(0, m.exactMatches - 1);
@@ -490,7 +527,9 @@ const StockAuditModule = (() => {
     else if (recordObj.verificationStatus === 'stage_mismatch') m.stageMismatches += 1;
 
     const totalTarget = m.expectedBatches || 1;
-    m.pctComplete = Math.min(100, Math.round((m.verifiedBatches / totalTarget) * 100));
+    const inScopeVerified = Math.max(0, m.expectedBatches - m.missingBatches);
+    m.inScopeVerified = inScopeVerified;
+    m.pctComplete = Math.min(100, Math.round((inScopeVerified / totalTarget) * 100));
   }
 
   // ── Main Render ────────────────────────────────────────────
@@ -614,7 +653,7 @@ const StockAuditModule = (() => {
             <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
               <div class="flex items-center justify-between text-xs text-muted mb-1">
                 <span><strong>Scope:</strong> ${session.stageScope === 'all' ? '🏢 Full Factory & Store' : '🏭 ' + (STAGE_LABELS[session.stageScope] || session.stageScope)} | <strong>Auditor:</strong> ${session.auditorName || '—'} | <strong>Started:</strong> ${formatDate(session.startedAt)}</span>
-                <span class="font-bold text-blue" id="audit-progress-text">${metrics.verifiedBatches} of ${metrics.expectedBatches} Batches Verified (${metrics.pctComplete}%)</span>
+                <span class="font-bold text-blue" id="audit-progress-text">${formatAuditProgressText(session, metrics)}</span>
               </div>
               <div style="width:100%; height:8px; background:var(--border); border-radius:4px; overflow:hidden;">
                 <div id="audit-progress-bar" style="width:${metrics.pctComplete}%; height:100%; background:linear-gradient(90deg, var(--accent-blue), #10b981); border-radius:4px; transition:width 0.3s;"></div>
@@ -956,7 +995,7 @@ const StockAuditModule = (() => {
     if (tabBadgeMissing) tabBadgeMissing.textContent = metrics.missingBatches;
 
     const progressText = document.getElementById('audit-progress-text');
-    if (progressText) progressText.textContent = `${metrics.verifiedBatches} of ${metrics.expectedBatches} Batches Verified (${metrics.pctComplete}%)`;
+    if (progressText) progressText.textContent = formatAuditProgressText(session, metrics);
 
     const progressBar = document.getElementById('audit-progress-bar');
     if (progressBar) progressBar.style.width = `${metrics.pctComplete}%`;
@@ -3124,13 +3163,12 @@ const StockAuditModule = (() => {
 
     const completedAt = new Date().toISOString();
 
-    // 1. Snapshot expected batches with current status & count
+    // 1. Snapshot expected batches with compact status & count (omit bulky text fields to keep doc lightweight)
     const snapshotExpectedBatches = expectedBatches.map(b => ({
       id: b.id,
       batchNo: b.batchNo || '',
       jmrefNo: b.jmrefNo || '',
       partNo: b.partNo || '',
-      description: b.description || '',
       currentStage: b.currentStage || session.stageScope || '',
       status: b.status || 'active',
       initialQty: Number(b.initialQty) || 0,
@@ -3139,13 +3177,12 @@ const StockAuditModule = (() => {
       internalBatchNo: b.internalBatchNo || null
     }));
 
-    // 2. Snapshot missing batches with current status & count
+    // 2. Snapshot missing batches with compact status & count
     const snapshotMissingList = (metrics.missingList || []).map(b => ({
       id: b.id,
       batchNo: b.batchNo || '',
       jmrefNo: b.jmrefNo || '',
       partNo: b.partNo || '',
-      description: b.description || '',
       currentStage: b.currentStage || session.stageScope || '',
       status: b.status || 'active',
       initialQty: Number(b.initialQty) || 0,
@@ -3207,11 +3244,15 @@ const StockAuditModule = (() => {
   }
 
   async function reopenSession(sessionId) {
-    if (!confirm('Re-open this audit session for scanning?')) return;
+    if (!confirm('Re-open this audit session? All previously scanned batches will be kept so you can continue from where you stopped.')) return;
     try {
+      const session = DB.AuditSessions.find(sessionId);
       const updPayload = {
         status: 'in_progress',
-        completedAt: null
+        completedAt: null,
+        snapshotAt: null,
+        snapshotExpectedBatches: [],
+        snapshotMissingList: []
       };
       if (typeof DB.AuditSessions.updateAsync === 'function') {
         await DB.AuditSessions.updateAsync(sessionId, updPayload);
@@ -3220,9 +3261,13 @@ const StockAuditModule = (() => {
       }
       delete cachedExpectedBatchesBySession[sessionId];
       currentSessionId = sessionId;
+      pinnedAuditingStage = (session && session.stageScope && session.stageScope !== 'all') ? session.stageScope : 'auto';
       const userKey = getCurrentUserKey();
       try { localStorage.setItem(`jmpl_audit_active_session_${userKey}`, currentSessionId); } catch (e) {}
-      showToast('Audit session reopened!', 'info');
+      if (typeof DB !== 'undefined' && DB.AuditRecords && typeof DB.AuditRecords.fetchBySession === 'function') {
+        await DB.AuditRecords.fetchBySession(sessionId);
+      }
+      showToast('Audit session reopened! All previously scanned batches preserved.', 'success');
       render();
     } catch (err) {
       console.error('Reopen audit session error:', err);
@@ -3941,7 +3986,11 @@ const StockAuditModule = (() => {
     changePageVerified: (page) => { verifiedCurrentPage = page; render(); },
     changePageMissing: (page) => { missingCurrentPage = page; render(); },
     getAuditProdAgeConfig,
-    getBatchProductionAge
+    getBatchProductionAge,
+    invalidateSessionCache: (sessionId) => {
+      if (sessionId) delete cachedExpectedBatchesBySession[sessionId];
+      else cachedExpectedBatchesBySession = {};
+    }
   };
 })();
 

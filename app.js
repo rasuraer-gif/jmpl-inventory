@@ -1044,9 +1044,9 @@ const App = (() => {
       }
     }
 
-    // Trigger on-demand background fetch for module-specific data (force refresh for tasks & stock-audit so active updates always show)
+    // Trigger on-demand background fetch for module-specific data (force refresh for tasks, stock-audit, and delivery challans so active updates always show)
     if (typeof DB !== 'undefined' && typeof DB.ensureModuleLoaded === 'function') {
-      const forceModuleSync = (moduleId === 'task-tracking' || moduleId === 'stock-audit');
+      const forceModuleSync = (moduleId === 'task-tracking' || moduleId === 'stock-audit' || moduleId === 'delivery-challan' || moduleId === 'dc-jobwork' || moduleId === 'dc-rm-processing');
       DB.ensureModuleLoaded(moduleId, forceModuleSync).then(() => {
         if (moduleId === 'stock-audit' && currentModule === 'stock-audit' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.render === 'function') {
           StockAuditModule.render();
@@ -1234,9 +1234,10 @@ const App = (() => {
             }
           }
         }, 180);
-      } else if (table === 'deliveryChallans' && currentModule === 'delivery-challan') {
-        if (typeof DeliveryChallanModule !== 'undefined' && typeof DeliveryChallanModule.render === 'function') {
-          DeliveryChallanModule.render();
+      } else if (table === 'deliveryChallans' && (currentModule === 'delivery-challan' || currentModule === 'dc-jobwork' || currentModule === 'dc-rm-processing')) {
+        const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
+        if (!activeModal && typeof DeliveryChallanModule !== 'undefined' && typeof DeliveryChallanModule.render === 'function') {
+          DeliveryChallanModule.render(currentModule === 'dc-rm-processing' ? 'rm-processing' : 'jobwork');
         }
       } else if (table === 'rawMaterials' && currentModule === 'rm-master') {
         if (typeof RmMasterModule !== 'undefined' && typeof RmMasterModule.render === 'function') {
@@ -1246,7 +1247,10 @@ const App = (() => {
         if (typeof MouldTrackingModule !== 'undefined' && typeof MouldTrackingModule.render === 'function') {
           MouldTrackingModule.render();
         }
-      } else if (table === 'auditSessions' && currentModule === 'stock-audit') {
+      } else if ((table === 'auditSessions' || table === 'auditRecords') && currentModule === 'stock-audit') {
+        if (table === 'auditRecords' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.invalidateSessionCache === 'function') {
+          StockAuditModule.invalidateSessionCache();
+        }
         const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
         if (!activeModal && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.render === 'function') {
           StockAuditModule.render();

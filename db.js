@@ -889,17 +889,27 @@ const DB = (() => {
         _loadedModules.add('delivery-challan');
         _loadedModules.add('dc-jobwork');
         _loadedModules.add('dc-rm-processing');
-        const [dcSnap, rmSnap, grnSnap] = await Promise.all([
-          db.collection('deliveryChallans').get().catch(err => { console.warn("[DB] deliveryChallans fetch error:", err); return null; }),
+        if (!_deliveryChallansListener && typeof db.collection === 'function') {
+          _deliveryChallansListener = db.collection('deliveryChallans').onSnapshot(snap => {
+            if (!snap || !snap.docs) return;
+            cache.deliveryChallans = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            rebuildIndexesForTable('deliveryChallans');
+            saveLocal('deliveryChallans');
+            triggerDataChange('deliveryChallans');
+          }, err => console.warn('[DB] deliveryChallans listener warning:', err));
+        } else {
+          const dcSnap = await db.collection('deliveryChallans').get().catch(err => { console.warn("[DB] deliveryChallans fetch error:", err); return null; });
+          if (dcSnap && dcSnap.docs) {
+            cache.deliveryChallans = dcSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+            rebuildIndexesForTable('deliveryChallans');
+            saveLocal('deliveryChallans');
+            triggerDataChange('deliveryChallans');
+          }
+        }
+        const [rmSnap, grnSnap] = await Promise.all([
           db.collection('rawMaterials').get().catch(err => { console.warn("[DB] rawMaterials fetch error:", err); return null; }),
           db.collection('grnRecords').get().catch(err => { console.warn("[DB] grnRecords fetch error:", err); return null; })
         ]);
-        if (dcSnap && dcSnap.docs && dcSnap.docs.length > 0) {
-          cache.deliveryChallans = dcSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-          rebuildIndexesForTable('deliveryChallans');
-          saveLocal('deliveryChallans');
-          triggerDataChange('deliveryChallans');
-        }
         if (rmSnap && rmSnap.docs && rmSnap.docs.length > 0) {
           cache.rawMaterials = rmSnap.docs.map(d => ({ id: d.id, ...d.data() }));
           rebuildIndexesForTable('rawMaterials');
@@ -1060,7 +1070,12 @@ const DB = (() => {
       }
       
       const firestoreInstance = firebase.firestore();
-      
+      try {
+        firestoreInstance.settings({ experimentalAutoDetectLongPolling: true });
+      } catch (settingsErr) {
+        console.warn("[DB] Firestore settings warning:", settingsErr);
+      }
+
       // In-Memory Mode: JMPL uses localStorage for fast caching; running Firestore in-memory
       // guarantees zero IndexedDB transaction deadlocks, zero multi-tab conflicts, and instant startup.
       db = firestoreInstance;
@@ -2106,7 +2121,34 @@ const DB = (() => {
     }
   }
 
-  // Resilient Cloud Writer with Timeout & Background Auto-Dequeue
+  let _streamResetPromise = null;
+  function isRecoverableStreamError(err) {
+    const msg = String((err && err.message) || err || '').toLowerCase();
+    return msg.includes('missing stream token') ||
+      msg.includes('stream') ||
+      msg.includes('unavailable') ||
+      msg.includes('aborted') ||
+      msg.includes('internal');
+  }
+
+  async function resetFirestoreWriteStream() {
+    if (!db) return;
+    if (_streamResetPromise) return _streamResetPromise;
+    _streamResetPromise = (async () => {
+      try {
+        await db.disableNetwork();
+        await new Promise(r => setTimeout(r, 150));
+        await db.enableNetwork();
+      } catch (_) {
+        try { await db.enableNetwork(); } catch (__) {}
+      } finally {
+        _streamResetPromise = null;
+      }
+    })();
+    return _streamResetPromise;
+  }
+
+  // Resilient Cloud Writer with Stream Recovery, Timeout & Background Auto-Dequeue
   function syncDocToCloud(table, id, docData, operation = 'set') {
     if (!db) return Promise.resolve();
     if (operation !== 'delete' && isTestEntity(docData, table)) {
@@ -2115,25 +2157,34 @@ const DB = (() => {
     }
     triggerSyncStateChange(table, true);
 
-    const executeOp = () => {
+    const runSingleWrite = () => {
+      if (operation === 'delete') {
+        return db.collection(table).doc(id).delete();
+      }
+      let payload = docData;
+      if (!payload && operation === 'set' && cache[table]) {
+        const latest = cache[table].find(r => r && r.id === id);
+        if (latest) {
+          payload = latest;
+        }
+      }
+      if (payload) {
+        payload = sanitizeFirestoreDoc({ ...payload });
+        delete payload.id;
+      }
+      return db.collection(table).doc(id).set(payload || {}, { merge: true });
+    };
+
+    const executeOp = async () => {
       try {
-        if (operation === 'delete') {
-          return db.collection(table).doc(id).delete();
-        }
-        let payload = docData;
-        if (!payload && operation === 'set' && cache[table]) {
-          const latest = cache[table].find(r => r && r.id === id);
-          if (latest) {
-            payload = latest;
-          }
-        }
-        if (payload) {
-          payload = sanitizeFirestoreDoc({ ...payload });
-          delete payload.id;
-        }
-        return db.collection(table).doc(id).set(payload || {}, { merge: true });
+        return await runSingleWrite();
       } catch (err) {
-        return Promise.reject(err);
+        if (isRecoverableStreamError(err)) {
+          console.warn(`[DB] Firestore write stream reset & retry on ${table}/${id}:`, err.message);
+          await resetFirestoreWriteStream();
+          return await runSingleWrite();
+        }
+        throw err;
       }
     };
 
@@ -2158,11 +2209,11 @@ const DB = (() => {
           opTimedOut = true;
           reject(new Error('Cloud sync delayed'));
         }
-      }, 6000);
+      }, 12000);
     });
 
     return Promise.race([opPromise, timeoutPromise]).catch(err => {
-      console.warn(`[DB] Cloud sync delayed on ${table}/${id} (${err.message}). Queuing for background sync.`);
+      console.warn(`[DB] Cloud sync delayed on ${table}/${id} (${err.message}).`);
       triggerSyncStateChange(table, false);
       throw err;
     });
@@ -2472,6 +2523,25 @@ const DB = (() => {
     if (!db && typeof navigator !== 'undefined' && navigator.onLine !== false && !isInitialized) {
       await waitForDb(6000);
     }
+    const strictOnline = STRICT_ONLINE_TABLES.has(table) && localStorage.getItem('jmpl_db_is_local_backup') !== 'true';
+    if (strictOnline) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error('Offline: Internet connection is required to delete records online.');
+      }
+      if (!db) {
+        await waitForDb(4000);
+      }
+      if (!db) {
+        throw new Error('Cloud database is not connected. Please retry when online.');
+      }
+      await syncDocToCloud(table, id, null, 'delete');
+      dequeuePendingSync(table, id);
+      cache[table] = cache[table].filter(r => r.id !== id);
+      rebuildIndexesForTable(table);
+      saveLocalImmediate(table);
+      triggerDataChange(table);
+      return;
+    }
     assertOnline('delete from ' + table);
 
     const prevItem = cache[table].find(r => r.id === id);
@@ -2704,7 +2774,7 @@ const DB = (() => {
         ? buildBatchSyncSignalPayload(cloudOps, nowIso)
         : null;
 
-      const commitPromise = (async () => {
+      const runBatchWrites = async () => {
         if (syncSignal && cloudOps.length <= 395) {
           const wb = db.batch();
           for (const cop of cloudOps) {
@@ -2727,6 +2797,20 @@ const DB = (() => {
           }
           if (syncSignal) {
             db.collection('metadata').doc('batch_sync').set(syncSignal, { merge: true }).catch(() => {});
+          }
+        }
+      };
+
+      const commitPromise = (async () => {
+        try {
+          await runBatchWrites();
+        } catch (err) {
+          if (isRecoverableStreamError(err)) {
+            console.warn('[DB] Firestore batch stream reset & retry:', err.message);
+            await resetFirestoreWriteStream();
+            await runBatchWrites();
+          } else {
+            throw err;
           }
         }
         opFinished = true;
@@ -4493,6 +4577,7 @@ const DB = (() => {
   let _activeAuditSessionListener = null;
   let _activeAuditSessionId = null;
   let _auditSessionsListener = null;
+  let _deliveryChallansListener = null;
 
   const AuditRecords = {
     all: () => getAll('auditRecords'),

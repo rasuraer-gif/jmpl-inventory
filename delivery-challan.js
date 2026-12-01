@@ -667,10 +667,7 @@ const DeliveryChallanModule = (() => {
       const dateStr = new Date().toISOString().slice(0, 10);
       const destStage = vendor.department;
 
-      const allDCs = DB.DeliveryChallans ? DB.DeliveryChallans.all() : [];
-      const year = new Date().getFullYear();
-      const seq = allDCs.filter(d => d.dcNo && d.dcNo.includes(year)).length + 1;
-      const dcNo = `DC-JMPL-${year}-${String(seq).padStart(4, '0')}`;
+      const dcNo = await generateNextDcNoAsync();
 
       // Process batch movements + DC save atomically in one single cloud batch commit
       const batchOps = [];
@@ -1212,10 +1209,7 @@ const DeliveryChallanModule = (() => {
 
     try {
       const session = typeof Auth !== 'undefined' ? Auth.getSession() : null;
-      const allDCs = DB.DeliveryChallans ? DB.DeliveryChallans.all() : [];
-      const year = new Date().getFullYear();
-      const seq = allDCs.filter(d => d.dcNo && d.dcNo.includes(year)).length + 1;
-      const dcNo = `DC-JMPL-${year}-${String(seq).padStart(4, '0')}`;
+      const dcNo = await generateNextDcNoAsync();
 
       const newDC = await DB.DeliveryChallans.insertAsync({
         dcNo,
@@ -1454,15 +1448,51 @@ const DeliveryChallanModule = (() => {
     }, 60);
   }
 
-  function deleteChallan(dcId) {
+  async function generateNextDcNoAsync() {
+    if (typeof DB !== 'undefined' && DB.DeliveryChallans && typeof DB.DeliveryChallans.fetchFromCloud === 'function') {
+      try { await DB.DeliveryChallans.fetchFromCloud(); } catch (_) {}
+    }
+    const allDCs = (typeof DB !== 'undefined' && DB.DeliveryChallans) ? DB.DeliveryChallans.all() : [];
+    const year = new Date().getFullYear();
+    const prefix = `DC-JMPL-${year}-`;
+    let maxSeq = 0;
+    const existingSet = new Set();
+    allDCs.forEach(d => {
+      if (!d || !d.dcNo) return;
+      const dcStr = String(d.dcNo).trim();
+      existingSet.add(dcStr);
+      if (dcStr.startsWith(prefix)) {
+        const n = parseInt(dcStr.slice(prefix.length), 10);
+        if (!isNaN(n) && n > maxSeq) maxSeq = n;
+      }
+    });
+    let nextSeq = maxSeq + 1;
+    let candidate = `${prefix}${String(nextSeq).padStart(4, '0')}`;
+    while (existingSet.has(candidate)) {
+      nextSeq++;
+      candidate = `${prefix}${String(nextSeq).padStart(4, '0')}`;
+    }
+    return candidate;
+  }
+
+  async function deleteChallan(dcId) {
     const dc = DB.DeliveryChallans ? DB.DeliveryChallans.find(dcId) : null;
     if (!dc) return;
-    
+
     const confirmDelete = confirm(`Are you sure you want to delete Delivery Challan: ${dc.dcNo}?`);
-    if (confirmDelete) {
-      DB.DeliveryChallans.remove(dcId);
+    if (!confirmDelete) return;
+
+    try {
+      if (typeof DB.DeliveryChallans.removeAsync === 'function') {
+        await DB.DeliveryChallans.removeAsync(dcId);
+      } else {
+        DB.DeliveryChallans.remove(dcId);
+      }
       showToast('Delivery Challan deleted', 'success');
       render(currentScreen);
+    } catch (err) {
+      console.error('Delete DC error:', err);
+      showToast('Could not delete Delivery Challan online: ' + (err.message || err), 'error');
     }
   }
 
