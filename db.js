@@ -181,9 +181,6 @@ const DB = (() => {
             _connectionHealthy = false;
             triggerSyncStateChange('connection', true);
           }
-          if (db) {
-            try { db.enableNetwork(); } catch (e) {}
-          }
         }
         return false;
       }
@@ -197,15 +194,16 @@ const DB = (() => {
       showToast('Checking Cloud Connection...', 'info');
     }
     try {
-      // Idempotently wake network channel without tearing down active listener sockets
-      await db.enableNetwork();
+      if (!_firestoreSdkBroken) {
+        await db.enableNetwork();
+      }
       const isHealthy = await pingCloud(5000);
 
       if (isHealthy) {
         _connectionHealthy = true;
         _consecutiveFailures = 0;
         triggerSyncStateChange('connection', false);
-        if (typeof recheckAllListeners === 'function') recheckAllListeners();
+        if (typeof recheckAllListeners === 'function' && !_firestoreSdkBroken) recheckAllListeners();
         // Check master reference data without forcing fresh DB reads if already cached (< 4 hours)
         await syncMasterDataIfStale(false);
         if (!silent && typeof showToast === 'function') {
@@ -214,10 +212,12 @@ const DB = (() => {
         }
         console.log(`[DB] Cloud Firestore connection verified and Master cache verified (${cache.master?.length} parts).`);
       } else {
-        // Deep reset: cycle network stack only if genuine disconnect occurred
-        await db.disableNetwork();
-        await new Promise(r => setTimeout(r, 250));
-        await db.enableNetwork();
+        if (!silent && !_firestoreSdkBroken) {
+          // Only cycle network stack on explicit manual reconnect, never on background timers
+          await db.disableNetwork();
+          await new Promise(r => setTimeout(r, 250));
+          await db.enableNetwork();
+        }
         const retryOk = await pingCloud(7000);
         _connectionHealthy = retryOk;
         _consecutiveFailures = retryOk ? 0 : _consecutiveFailures + 1;
@@ -478,10 +478,9 @@ const DB = (() => {
   function handleUserResumed() {
     _lastActiveTime = Date.now();
     if (db && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-      try { db.enableNetwork(); } catch (e) {}
       pingCloud(4000).then(ok => {
         if (ok) {
-          if (typeof recheckAllListeners === 'function') recheckAllListeners();
+          if (typeof recheckAllListeners === 'function' && !_firestoreSdkBroken) recheckAllListeners();
           syncBatchesDeltaAsync(true).catch(() => {});
         }
       }).catch(() => {});
@@ -2175,30 +2174,110 @@ const DB = (() => {
   }
 
   let _streamResetPromise = null;
+  let _firestoreSdkBroken = false;
+
+  function isSdkAssertionError(err) {
+    const msg = String((err && err.message) || err || '').toLowerCase();
+    return msg.includes('internal assertion failed') || msg.includes('unexpected state');
+  }
+
   function isRecoverableStreamError(err) {
     const msg = String((err && err.message) || err || '').toLowerCase();
     return msg.includes('missing stream token') ||
       msg.includes('stream') ||
       msg.includes('unavailable') ||
       msg.includes('aborted') ||
-      msg.includes('internal');
+      msg.includes('internal') ||
+      msg.includes('unexpected state');
   }
 
   async function resetFirestoreWriteStream() {
-    if (!db) return;
-    if (_streamResetPromise) return _streamResetPromise;
-    _streamResetPromise = (async () => {
-      try {
-        await db.disableNetwork();
-        await new Promise(r => setTimeout(r, 150));
-        await db.enableNetwork();
-      } catch (_) {
-        try { await db.enableNetwork(); } catch (__) {}
-      } finally {
-        _streamResetPromise = null;
+    // Avoid toggling db.disableNetwork()/enableNetwork() during active writes/listeners,
+    // which triggers Firestore 10.8.0 INTERNAL ASSERTION FAILED: Unexpected state.
+    return Promise.resolve();
+  }
+
+  function fromFirestoreRestValue(v) {
+    if (!v || typeof v !== 'object') return null;
+    if ('nullValue' in v) return null;
+    if ('booleanValue' in v) return Boolean(v.booleanValue);
+    if ('integerValue' in v) return Number(v.integerValue);
+    if ('doubleValue' in v) return Number(v.doubleValue);
+    if ('stringValue' in v) return String(v.stringValue);
+    if ('timestampValue' in v) return String(v.timestampValue);
+    if ('arrayValue' in v) {
+      const vals = v.arrayValue && Array.isArray(v.arrayValue.values) ? v.arrayValue.values : [];
+      return vals.map(fromFirestoreRestValue);
+    }
+    if ('mapValue' in v) {
+      const fields = (v.mapValue && v.mapValue.fields) ? v.mapValue.fields : {};
+      const out = {};
+      for (const k of Object.keys(fields)) {
+        out[k] = fromFirestoreRestValue(fields[k]);
       }
-    })();
-    return _streamResetPromise;
+      return out;
+    }
+    return null;
+  }
+
+  function decodeFirestoreRestDoc(doc) {
+    if (!doc || !doc.name) return null;
+    const id = doc.name.split('/').pop();
+    const fields = doc.fields || {};
+    const out = { id };
+    for (const k of Object.keys(fields)) {
+      out[k] = fromFirestoreRestValue(fields[k]);
+    }
+    return out;
+  }
+
+  async function getDocViaRestFallback(table, id) {
+    const cfg = (typeof JMPL_CONFIG !== 'undefined' && JMPL_CONFIG.firebaseConfig) ? JMPL_CONFIG.firebaseConfig : null;
+    if (!cfg || !cfg.projectId || !cfg.apiKey || typeof fetch !== 'function') {
+      throw new Error('Firestore REST read fallback unavailable');
+    }
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/${encodeURIComponent(table)}/${encodeURIComponent(id)}?key=${encodeURIComponent(cfg.apiKey)}`;
+    const resp = await fetch(url, { method: 'GET' });
+    if (resp.status === 404) return { exists: false, id, data: null };
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      throw new Error(`REST read failed (${resp.status}): ${txt.slice(0, 160)}`);
+    }
+    const doc = await resp.json();
+    const decoded = decodeFirestoreRestDoc(doc);
+    return { exists: Boolean(decoded), id, data: decoded };
+  }
+
+  async function queryBatchNoViaRestFallback(cleanUpper) {
+    const cfg = (typeof JMPL_CONFIG !== 'undefined' && JMPL_CONFIG.firebaseConfig) ? JMPL_CONFIG.firebaseConfig : null;
+    if (!cfg || !cfg.projectId || !cfg.apiKey || typeof fetch !== 'function') {
+      throw new Error('Firestore REST query fallback unavailable');
+    }
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents:runQuery?key=${encodeURIComponent(cfg.apiKey)}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'batches' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'batchNo' },
+              op: 'EQUAL',
+              value: { stringValue: cleanUpper }
+            }
+          },
+          limit: 1
+        }
+      })
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      throw new Error(`REST query failed (${resp.status}): ${txt.slice(0, 160)}`);
+    }
+    const rows = await resp.json();
+    const match = Array.isArray(rows) ? rows.find(r => r && r.document) : null;
+    return match ? decodeFirestoreRestDoc(match.document) : null;
   }
 
   function toFirestoreRestValue(val) {
@@ -2279,10 +2358,13 @@ const DB = (() => {
           fields[k] = toFirestoreRestValue(clean[k]);
           fieldPaths.push('`' + k.replace(/`/g, '') + '`');
         }
-        return {
-          update: { name, fields },
-          updateMask: { fieldPaths }
+        const writeObj = {
+          update: { name, fields }
         };
+        if (fieldPaths.length > 0) {
+          writeObj.updateMask = { fieldPaths };
+        }
+        return writeObj;
       });
       const resp = await fetch(url, {
         method: 'POST',
@@ -2326,17 +2408,18 @@ const DB = (() => {
     };
 
     const executeOp = async () => {
+      if (_firestoreSdkBroken) {
+        return await writeDocViaRestFallback(table, id, operation === 'delete' ? null : resolvePayload(), operation);
+      }
       try {
         return await runSingleWrite();
       } catch (err) {
-        if (isRecoverableStreamError(err)) {
-          console.warn(`[DB] Firestore write stream reset & REST fallback on ${table}/${id}:`, err.message);
-          try {
-            await resetFirestoreWriteStream();
-            return await runSingleWrite();
-          } catch (retryErr) {
-            return await writeDocViaRestFallback(table, id, operation === 'delete' ? null : resolvePayload(), operation);
-          }
+        if (isSdkAssertionError(err)) {
+          _firestoreSdkBroken = true;
+        }
+        if (isRecoverableStreamError(err) || isSdkAssertionError(err)) {
+          console.warn(`[DB] Firestore write REST fallback on ${table}/${id}:`, err.message);
+          return await writeDocViaRestFallback(table, id, operation === 'delete' ? null : resolvePayload(), operation);
         }
         throw err;
       }
@@ -2818,15 +2901,36 @@ const DB = (() => {
       for (const op of ops) {
         if (op.type === 'update' && op.table === 'batches' && op.id && (op.expectedStage !== undefined || op.expectedStatus !== undefined)) {
           guardChecks.push((async () => {
-            const snap = await db.collection('batches').doc(op.id).get({ source: 'server' });
-            if (!snap.exists) {
+            let exists = false;
+            let cloudData = null;
+            if (_firestoreSdkBroken) {
+              const res = await getDocViaRestFallback('batches', op.id);
+              exists = res.exists;
+              cloudData = res.data;
+            } else {
+              try {
+                const snap = await db.collection('batches').doc(op.id).get({ source: 'server' });
+                exists = snap.exists;
+                cloudData = exists ? { id: snap.id, ...snap.data() } : null;
+              } catch (err) {
+                if (isSdkAssertionError(err)) _firestoreSdkBroken = true;
+                if (isSdkAssertionError(err) || isRecoverableStreamError(err)) {
+                  console.warn('[DB] Pre-flight guard REST fallback for batch', op.id, err.message);
+                  const res = await getDocViaRestFallback('batches', op.id);
+                  exists = res.exists;
+                  cloudData = res.data;
+                } else {
+                  throw err;
+                }
+              }
+            }
+            if (!exists || !cloudData) {
               throw new Error('Batch no longer exists in Cloud database.');
             }
-            const cloudData = { id: snap.id, ...snap.data() };
             const stageMismatch = op.expectedStage !== undefined && cloudData.currentStage !== op.expectedStage;
             const statusMismatch = op.expectedStatus !== undefined && cloudData.status !== op.expectedStatus;
             if (stageMismatch || statusMismatch) {
-              applyRemoteDocToCache('batches', snap.id, cloudData);
+              applyRemoteDocToCache('batches', cloudData.id, cloudData);
               rebuildIndexesForTable('batches');
               saveLocalImmediate('batches');
               recordMaxUpdatedAt([cloudData]);
@@ -2834,16 +2938,33 @@ const DB = (() => {
               throw new Error(`Batch ${cloudData.batchNo || op.id} was already moved to "${cloudData.currentStage}" (${cloudData.status}) by another user. Screen refreshed.`);
             }
             // Refresh cached row with latest cloud snapshot before applying changes
-            applyRemoteDocToCache('batches', snap.id, cloudData);
+            applyRemoteDocToCache('batches', cloudData.id, cloudData);
           })());
         } else if (op.type === 'insert' && op.table === 'batches' && op.record && op.record.batchNo && op.checkCloudDuplicate !== false) {
           const cleanUpper = String(op.record.batchNo).trim().toUpperCase();
           guardChecks.push((async () => {
-            const dupSnap = await db.collection('batches').where('batchNo', '==', cleanUpper).limit(1).get({ source: 'server' });
-            if (dupSnap && !dupSnap.empty) {
-              const existingDoc = dupSnap.docs[0];
-              const cloudData = { id: existingDoc.id, ...existingDoc.data() };
-              applyRemoteDocToCache('batches', existingDoc.id, cloudData);
+            let existingCloudData = null;
+            if (_firestoreSdkBroken) {
+              existingCloudData = await queryBatchNoViaRestFallback(cleanUpper);
+            } else {
+              try {
+                const dupSnap = await db.collection('batches').where('batchNo', '==', cleanUpper).limit(1).get({ source: 'server' });
+                if (dupSnap && !dupSnap.empty) {
+                  const existingDoc = dupSnap.docs[0];
+                  existingCloudData = { id: existingDoc.id, ...existingDoc.data() };
+                }
+              } catch (err) {
+                if (isSdkAssertionError(err)) _firestoreSdkBroken = true;
+                if (isSdkAssertionError(err) || isRecoverableStreamError(err)) {
+                  console.warn('[DB] Duplicate check REST fallback for batchNo', cleanUpper, err.message);
+                  existingCloudData = await queryBatchNoViaRestFallback(cleanUpper);
+                } else {
+                  throw err;
+                }
+              }
+            }
+            if (existingCloudData) {
+              applyRemoteDocToCache('batches', existingCloudData.id, existingCloudData);
               rebuildIndexesForTable('batches');
               saveLocalImmediate('batches');
               triggerDataChange('batches');
@@ -2964,22 +3085,24 @@ const DB = (() => {
       };
 
       const commitPromise = (async () => {
-        try {
-          await runBatchWrites();
-        } catch (err) {
-          if (isRecoverableStreamError(err)) {
-            console.warn('[DB] Firestore batch stream reset & REST fallback:', err.message);
-            try {
-              await resetFirestoreWriteStream();
-              await runBatchWrites();
-            } catch (retryErr) {
-              const allRestOps = syncSignal
-                ? [...cloudOps, { table: 'metadata', id: 'batch_sync', operation: 'set', docData: syncSignal }]
-                : cloudOps;
-              await commitBatchViaRestFallback(allRestOps);
+        const allRestOps = syncSignal
+          ? [...cloudOps, { table: 'metadata', id: 'batch_sync', operation: 'set', docData: syncSignal }]
+          : cloudOps;
+        if (_firestoreSdkBroken) {
+          await commitBatchViaRestFallback(allRestOps);
+        } else {
+          try {
+            await runBatchWrites();
+          } catch (err) {
+            if (isSdkAssertionError(err)) {
+              _firestoreSdkBroken = true;
             }
-          } else {
-            throw err;
+            if (isRecoverableStreamError(err) || isSdkAssertionError(err)) {
+              console.warn('[DB] Firestore batch REST fallback:', err.message);
+              await commitBatchViaRestFallback(allRestOps);
+            } else {
+              throw err;
+            }
           }
         }
         opFinished = true;
@@ -3005,7 +3128,6 @@ const DB = (() => {
         dequeuePendingSyncMany(cloudOps);
       } catch (err) {
         triggerSyncStateChange('batch', false);
-        try { db.enableNetwork(); } catch (_) {}
         if (requireOnline) {
           console.error('[DB] Online batch commit failed:', err);
           throw err;
