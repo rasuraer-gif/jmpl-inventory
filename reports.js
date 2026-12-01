@@ -4548,38 +4548,87 @@ const ReportsModule = (() => {
       return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
+    function decodeSessMissingSnapshot(sess) {
+      if (!sess) return [];
+      if (typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.getSessionSnapshotMissing === 'function') {
+        return StockAuditModule.getSessionSnapshotMissing(sess);
+      }
+      if (typeof sess.snapshotMissingCompact === 'string' && sess.snapshotMissingCompact.trim()) {
+        try {
+          const arr = JSON.parse(sess.snapshotMissingCompact);
+          if (Array.isArray(arr) && arr.length > 0) {
+            return arr.map(row => Array.isArray(row) ? {
+              id: row[0] || '', batchNo: row[1] || '', jmrefNo: row[2] || '', partNo: row[3] || '',
+              currentStage: row[4] || '', status: row[5] || 'active', initialQty: Number(row[6]) || 0,
+              expectedQty: Number(row[7]) || 0, productionDate: row[8] || '', internalBatchNo: row[9] != null ? row[9] : null
+            } : row).filter(Boolean);
+          }
+        } catch (e) {}
+      }
+      if (typeof sess.snapshotMissingIdsCompact === 'string' && sess.snapshotMissingIdsCompact.trim() && typeof sess.snapshotExpectedCompact === 'string' && sess.snapshotExpectedCompact.trim()) {
+        try {
+          const idsSet = new Set(JSON.parse(sess.snapshotMissingIdsCompact));
+          const expArr = JSON.parse(sess.snapshotExpectedCompact);
+          if (Array.isArray(expArr)) {
+            return expArr.filter(row => Array.isArray(row) && idsSet.has(row[0])).map(row => ({
+              id: row[0] || '', batchNo: row[1] || '', jmrefNo: row[2] || '', partNo: row[3] || '',
+              currentStage: row[4] || '', status: row[5] || 'active', initialQty: Number(row[6]) || 0,
+              expectedQty: Number(row[7]) || 0, productionDate: row[8] || '', internalBatchNo: row[9] != null ? row[9] : null
+            }));
+          }
+        } catch (e) {}
+      }
+      return Array.isArray(sess.snapshotMissingList) ? sess.snapshotMissingList : [];
+    }
+
+    function getSessionMissingItems(sess) {
+      if (!sess) return [];
+      const snapMissing = sess.status === 'completed' ? decodeSessMissingSnapshot(sess) : [];
+      if (snapMissing.length > 0) return snapMissing;
+
+      const sessRecords = DB.AuditRecords ? DB.AuditRecords.bySession(sess.id) : [];
+      const verifiedIds = new Set(sessRecords.map(r => r.batchId).filter(Boolean));
+      const verifiedNos = new Set(sessRecords.map(r => (r.batchNo || '').trim().toLowerCase()));
+      const scope = sess.stageScope || 'all';
+      const cutoff = sess.completedAt || null;
+      const normDate = (typeof StockAuditModule !== 'undefined' && StockAuditModule.normalizeAuditDateStr)
+        ? StockAuditModule.normalizeAuditDateStr
+        : (d => String(d || '').slice(0, 10));
+      const cutoffDate = normDate(cutoff || sess.startedAt);
+
+      const expected = allBatches.filter(b => {
+        if (!b) return false;
+        const isVer = verifiedIds.has(b.id) || verifiedNos.has((b.batchNo || '').trim().toLowerCase());
+        if (typeof StockAuditModule !== 'undefined' && StockAuditModule.isExcludedAuditBatch) {
+          if (StockAuditModule.isExcludedAuditBatch(b, isVer)) return false;
+        } else if (!isVer) {
+          if (b.isArchived || b.status === 'rejected' || b.status === 'missing') return false;
+          const bNo = String(b.batchNo || '').toUpperCase();
+          if (bNo.includes('STK-ADJ') || bNo.includes('STK_ADJ') || bNo.includes('STKADJ')) return false;
+          if ((b.status === 'completed' || b.currentStage === 'store') && b.remainingQty != null && Number(b.remainingQty) <= 0) return false;
+        }
+        const prodDate = normDate(b.productionDate);
+        if (!isVer && sess.status === 'completed' && cutoff) {
+          if (b.createdAt && b.createdAt > cutoff) return false;
+          if (prodDate && cutoffDate && prodDate > cutoffDate) return false;
+        }
+        if (!isVer && sess.status === 'in_progress' && sess.startedAt && cutoffDate) {
+          if (prodDate && prodDate > cutoffDate) return false;
+        }
+        if (isVer) return true;
+        if (scope === 'all') return b.status === 'active' || b.currentStage === 'store' || b.status === 'completed';
+        if (scope === 'store') return b.currentStage === 'store' || b.status === 'completed';
+        return b.currentStage === scope && b.status === 'active';
+      });
+
+      return expected.filter(b => !verifiedIds.has(b.id) && !verifiedNos.has((b.batchNo || '').trim().toLowerCase()));
+    }
+
     let missingList = [];
     if (isAllSessions) {
       const missingBatchMap = new Map();
       allSessions.forEach(sess => {
-        let sessMissing = [];
-        if (sess.status === 'completed' && Array.isArray(sess.snapshotMissingList) && sess.snapshotMissingList.length > 0) {
-          sessMissing = sess.snapshotMissingList;
-        } else {
-          const sessRecords = DB.AuditRecords ? DB.AuditRecords.bySession(sess.id) : [];
-          const verifiedIds = new Set(sessRecords.map(r => r.batchId).filter(Boolean));
-          const verifiedNos = new Set(sessRecords.map(r => (r.batchNo || '').trim().toLowerCase()));
-          const scope = sess.stageScope || 'all';
-          const cutoff = sess.completedAt || null;
-          const cutoffDate = (cutoff || sess.startedAt || '').slice(0, 10);
-
-          const expected = allBatches.filter(b => {
-            if (!b) return false;
-            const isVer = verifiedIds.has(b.id) || verifiedNos.has((b.batchNo || '').trim().toLowerCase());
-            if (!isVer && sess.status === 'completed' && cutoff) {
-              if (b.createdAt && b.createdAt > cutoff) return false;
-              if (b.productionDate && cutoffDate && b.productionDate > cutoffDate) return false;
-            }
-            if (b.isArchived && !isVer) return false;
-            if (isVer) return true;
-            if (scope === 'all') return b.status === 'active' || b.currentStage === 'store' || b.status === 'completed';
-            if (scope === 'store') return b.currentStage === 'store' || b.status === 'completed';
-            return b.currentStage === scope && b.status === 'active';
-          });
-
-          sessMissing = expected.filter(b => !verifiedIds.has(b.id) && !verifiedNos.has((b.batchNo || '').trim().toLowerCase()));
-        }
-
+        const sessMissing = getSessionMissingItems(sess);
         sessMissing.forEach(b => {
           const key = b.id || (b.batchNo || '').trim().toLowerCase();
           if (!key) return;
@@ -4596,33 +4645,7 @@ const ReportsModule = (() => {
       });
       missingList = Array.from(missingBatchMap.values());
     } else {
-      if (primarySession.status === 'completed' && Array.isArray(primarySession.snapshotMissingList) && primarySession.snapshotMissingList.length > 0) {
-        missingList = primarySession.snapshotMissingList.map(b => ({ ...b, missingInSessions: [primarySession.title || primarySession.id] }));
-      } else {
-        const primaryRecords = DB.AuditRecords ? DB.AuditRecords.bySession(primarySession.id) : [];
-        const verifiedPrimaryIds = new Set(primaryRecords.map(r => r.batchId).filter(Boolean));
-        const verifiedPrimaryNos = new Set(primaryRecords.map(r => (r.batchNo || '').trim().toLowerCase()));
-        const scope = primarySession.stageScope || 'all';
-        const cutoff = primarySession.completedAt || null;
-        const cutoffDate = (cutoff || primarySession.startedAt || '').slice(0, 10);
-
-        const expected = allBatches.filter(b => {
-          if (!b) return false;
-          const isVer = verifiedPrimaryIds.has(b.id) || verifiedPrimaryNos.has((b.batchNo || '').trim().toLowerCase());
-          if (!isVer && primarySession.status === 'completed' && cutoff) {
-            if (b.createdAt && b.createdAt > cutoff) return false;
-            if (b.productionDate && cutoffDate && b.productionDate > cutoffDate) return false;
-          }
-          if (b.isArchived && !isVer) return false;
-          if (isVer) return true;
-          if (scope === 'all') return b.status === 'active' || b.currentStage === 'store' || b.status === 'completed';
-          if (scope === 'store') return b.currentStage === 'store' || b.status === 'completed';
-          return b.currentStage === scope && b.status === 'active';
-        });
-
-        missingList = expected.filter(b => !verifiedPrimaryIds.has(b.id) && !verifiedPrimaryNos.has((b.batchNo || '').trim().toLowerCase()))
-          .map(b => ({ ...b, missingInSessions: [primarySession.title || primarySession.id] }));
-      }
+      missingList = getSessionMissingItems(primarySession).map(b => ({ ...b, missingInSessions: [primarySession.title || primarySession.id] }));
     }
 
     // Cross-validate missing batches

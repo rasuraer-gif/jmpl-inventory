@@ -228,50 +228,195 @@ const StockAuditModule = (() => {
     return sorted[0];
   }
 
+  // ── Snapshot Serialization & Size Estimation Helpers ───────
+  function getUtf8ByteLength(str) {
+    if (!str) return 0;
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(String(str)).length;
+    }
+    return unescape(encodeURIComponent(String(str))).length;
+  }
+
+  function estimateFirestoreBytes(val) {
+    if (val === null || val === undefined || typeof val === 'boolean') return 1;
+    if (typeof val === 'number') return 8;
+    if (typeof val === 'string') return getUtf8ByteLength(val) + 1;
+    if (val instanceof Date) return 8;
+    if (Array.isArray(val)) {
+      let total = 0;
+      for (let i = 0; i < val.length; i++) {
+        total += estimateFirestoreBytes(val[i]);
+      }
+      return total;
+    }
+    if (typeof val === 'object') {
+      let total = 32;
+      const keys = Object.keys(val);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        total += getUtf8ByteLength(k) + 1 + estimateFirestoreBytes(val[k]);
+      }
+      return total;
+    }
+    return getUtf8ByteLength(String(val)) + 1;
+  }
+
+  function encodeSnapshotCompact(list) {
+    return JSON.stringify((list || []).map(b => [
+      b.id || '',
+      b.batchNo || '',
+      b.jmrefNo || '',
+      b.partNo || '',
+      b.currentStage || '',
+      b.status || 'active',
+      Number(b.initialQty) || 0,
+      Number(b.expectedQty) || 0,
+      b.productionDate || '',
+      b.internalBatchNo != null ? b.internalBatchNo : null
+    ]));
+  }
+
+  function decodeSnapshotCompact(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw !== 'string' || !raw.trim()) return [];
+    try {
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      return arr.map(row => Array.isArray(row) ? {
+        id: row[0] || '',
+        batchNo: row[1] || '',
+        jmrefNo: row[2] || '',
+        partNo: row[3] || '',
+        currentStage: row[4] || '',
+        status: row[5] || 'active',
+        initialQty: Number(row[6]) || 0,
+        expectedQty: Number(row[7]) || 0,
+        productionDate: row[8] || '',
+        internalBatchNo: row[9] != null ? row[9] : null
+      } : row).filter(Boolean);
+    } catch (e) {
+      console.warn('Failed to decode compact audit snapshot:', e);
+      return [];
+    }
+  }
+
+  function getSessionSnapshotExpected(session) {
+    if (!session) return [];
+    if (typeof session.snapshotExpectedCompact === 'string' && session.snapshotExpectedCompact.trim()) {
+      const decoded = decodeSnapshotCompact(session.snapshotExpectedCompact);
+      if (decoded.length > 0) return decoded;
+    }
+    return Array.isArray(session.snapshotExpectedBatches) ? session.snapshotExpectedBatches : [];
+  }
+
+  function getSessionSnapshotMissing(session) {
+    if (!session) return [];
+    if (typeof session.snapshotMissingCompact === 'string' && session.snapshotMissingCompact.trim()) {
+      const decoded = decodeSnapshotCompact(session.snapshotMissingCompact);
+      if (decoded.length > 0) return decoded;
+    }
+    if (typeof session.snapshotMissingIdsCompact === 'string' && session.snapshotMissingIdsCompact.trim()) {
+      try {
+        const idsArr = JSON.parse(session.snapshotMissingIdsCompact);
+        if (Array.isArray(idsArr)) {
+          const idSet = new Set(idsArr);
+          const exp = getSessionSnapshotExpected(session);
+          if (exp.length > 0) {
+            return exp.filter(b => b && idSet.has(b.id));
+          }
+        }
+      } catch (e) {
+        console.warn('Failed to decode compact missing IDs:', e);
+      }
+    }
+    return Array.isArray(session.snapshotMissingList) ? session.snapshotMissingList : [];
+  }
+
+  function normalizeAuditDateStr(raw) {
+    if (!raw) return '';
+    const s = String(raw).trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+    const dmy = s.match(/^(\d{2})[\/\-](\d{2})[\/\-](\d{4})$/);
+    if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+    const parsed = new Date(s);
+    if (!isNaN(parsed.getTime())) return parsed.toISOString().slice(0, 10);
+    return '';
+  }
+
+  function isExcludedAuditBatch(b, isVerified) {
+    if (!b) return true;
+    if (isVerified) return false;
+    if (b.isArchived) return true;
+    if (b.status === 'rejected' || b.status === 'missing') return true;
+    const bNo = String(b.batchNo || '').toUpperCase();
+    if (bNo.includes('STK-ADJ') || bNo.includes('STK_ADJ') || bNo.includes('STKADJ')) return true;
+    if (b.notes && (b.notes.includes('Closed via stock') || b.notes.includes('Zeroed via stock') || b.notes.includes('zeroing'))) return true;
+    if ((b.status === 'completed' || b.currentStage === 'store') && b.remainingQty !== undefined && b.remainingQty !== null && Number(b.remainingQty) <= 0) {
+      return true;
+    }
+    return false;
+  }
+
   // ── Calculate Expected Quantity for a Batch (Optimized) ────
   function getBatchExpectedQty(batch, stageRecsMap) {
     if (!batch) return 0;
-    
+    if (batch.expectedQty != null) return Math.max(0, Number(batch.expectedQty) || 0);
+
     // Use indexed map if provided, otherwise fetch stage records once
     let stageRecs = null;
     if (stageRecsMap && stageRecsMap[batch.id]) {
       stageRecs = stageRecsMap[batch.id];
+    } else if (typeof DB !== 'undefined' && DB.StageRecords) {
+      stageRecs = DB.StageRecords.byBatch
+        ? DB.StageRecords.byBatch(batch.id)
+        : DB.StageRecords.all().filter(r => r.batchId === batch.id);
     }
 
     if (batch.status === 'completed' || batch.currentStage === 'store') {
-      if (stageRecs) {
+      if (batch.notes && (batch.notes.includes('Closed via stock') || batch.notes.includes('Zeroed via stock') || batch.notes.includes('zeroing'))) {
+        return 0;
+      }
+      // Primary source for Store batches: remainingQty (already reflects sales/dispatch FIFO deductions)
+      if (batch.remainingQty !== undefined && batch.remainingQty !== null) {
+        return Math.max(0, Number(batch.remainingQty) || 0);
+      }
+      if (stageRecs && stageRecs.length > 0) {
+        const movedToStore = stageRecs.filter(r => r.movedTo === 'store' || r.toStage === 'store');
+        if (movedToStore.length > 0) {
+          const lastMove = movedToStore[movedToStore.length - 1];
+          const q = lastMove.outputQty != null ? Number(lastMove.outputQty) : Number(lastMove.inputQty);
+          if (Number.isFinite(q)) return Math.max(0, q);
+        }
         const storeRecs = stageRecs.filter(r => r.stage === 'store');
         if (storeRecs.length > 0) {
-          return storeRecs[storeRecs.length - 1].inputQty || batch.initialQty || 0;
-        }
-      } else {
-        const storeItem = DB.StoreInventory.byJmref ? DB.StoreInventory.byJmref(batch.jmrefNo) : null;
-        if (storeItem && typeof storeItem.available === 'number') {
-          const recs = DB.StageRecords.all().filter(r => r.batchId === batch.id && r.stage === 'store');
-          if (recs.length > 0) {
-            return recs[recs.length - 1].inputQty || batch.initialQty || 0;
-          }
+          const lastStore = storeRecs[storeRecs.length - 1];
+          const q = lastStore.inputQty != null ? Number(lastStore.inputQty) : Number(lastStore.outputQty);
+          if (Number.isFinite(q)) return Math.max(0, q);
         }
       }
-      return batch.initialQty || 0;
+      if (batch.currentQty !== undefined && batch.currentQty !== null) {
+        return Math.max(0, Number(batch.currentQty) || 0);
+      }
+      return Number(batch.initialQty) || 0;
     }
 
     // In-process stages: find incoming qty to currentStage
     if (batch.currentStage === 'production') {
-      return batch.initialQty || 0;
+      return Number(batch.currentQty != null ? batch.currentQty : batch.initialQty) || 0;
     }
 
-    if (!stageRecs) {
-      stageRecs = DB.StageRecords.all().filter(r => r.batchId === batch.id);
+    if (stageRecs && stageRecs.length > 0) {
+      const incoming = stageRecs.filter(r => r.movedTo === batch.currentStage || r.toStage === batch.currentStage);
+      if (incoming.length > 0) {
+        const last = incoming[incoming.length - 1];
+        return last.isRecheck ? (Number(last.recheckQty) || 0) : (Number(last.outputQty) || 0);
+      }
     }
 
-    const incoming = stageRecs.filter(r => r.movedTo === batch.currentStage);
-    if (incoming.length > 0) {
-      const last = incoming[incoming.length - 1];
-      return last.isRecheck ? (last.recheckQty || 0) : (last.outputQty || 0);
+    if (batch.currentQty !== undefined && batch.currentQty !== null) {
+      return Math.max(0, Number(batch.currentQty) || 0);
     }
-
-    return batch.initialQty || 0;
+    return Number(batch.initialQty) || 0;
   }
 
   // ── Calculate Expected In-Scope Batches for a Session ─────
@@ -303,9 +448,10 @@ const StockAuditModule = (() => {
     });
 
     // 1. If closed/finalized session has a frozen snapshot, return in-scope entries from the frozen snapshot
-    if (session.status === 'completed' && Array.isArray(session.snapshotExpectedBatches) && session.snapshotExpectedBatches.length > 0) {
-      if (scope === 'all') return session.snapshotExpectedBatches;
-      return session.snapshotExpectedBatches.filter(b => {
+    const frozenSnapshot = session.status === 'completed' ? getSessionSnapshotExpected(session) : [];
+    if (session.status === 'completed' && frozenSnapshot.length > 0) {
+      if (scope === 'all') return frozenSnapshot;
+      return frozenSnapshot.filter(b => {
         if (!b) return false;
         const clean = (b.batchNo || '').trim().toLowerCase();
         const rec = recByBatchId.get(b.id) || (clean ? recByBatchNo.get(clean) : null);
@@ -315,7 +461,7 @@ const StockAuditModule = (() => {
 
     const allBatches = DB.Batches.all();
     const cutoff = session.completedAt || null;
-    const cutoffDate = (cutoff || session.startedAt || '').slice(0, 10);
+    const cutoffDate = normalizeAuditDateStr(cutoff || session.startedAt);
 
     return allBatches.filter(b => {
       if (!b) return false;
@@ -324,19 +470,21 @@ const StockAuditModule = (() => {
       const rec = recByBatchId.get(b.id) || (clean ? recByBatchNo.get(clean) : null);
       const isVerified = !!rec;
 
+      // Filter archived, rejected, missing, STK-ADJ, and 0-remaining Store batches unless verified in this session
+      if (isExcludedAuditBatch(b, isVerified)) return false;
+
+      const prodDate = normalizeAuditDateStr(b.productionDate);
+
       // If session is completed, strictly exclude any new batches created after completedAt
       if (!isVerified && session.status === 'completed' && cutoff) {
         if (b.createdAt && b.createdAt > cutoff) return false;
-        if (b.productionDate && cutoffDate && b.productionDate > cutoffDate) return false;
+        if (prodDate && cutoffDate && prodDate > cutoffDate) return false;
       }
 
       // If session is in progress, exclude batches produced after the audit date unless verified in-scope
       if (!isVerified && session.status === 'in_progress' && session.startedAt && cutoffDate) {
-        if (b.productionDate && b.productionDate > cutoffDate) return false;
+        if (prodDate && prodDate > cutoffDate) return false;
       }
-
-      // Filter archived batches unless verified in-scope in this audit
-      if (b.isArchived && !isVerified) return false;
 
       return isBatchInSessionScope(b, scope, rec);
     });
@@ -359,27 +507,34 @@ const StockAuditModule = (() => {
 
     // If session is completed and has recorded metrics, return them directly unless forcing recompute
     if (session.status === 'completed' && session.metrics && !forceRecompute) {
+      const snapMissing = getSessionSnapshotMissing(session);
       const mSnap = {
         ...session.metrics,
-        missingList: session.snapshotMissingList || session.metrics.missingList || []
+        missingList: snapMissing.length > 0 ? snapMissing : (session.metrics.missingList || [])
       };
-      if ((session.stageScope || 'all') !== 'all' && Array.isArray(session.snapshotExpectedBatches) && session.snapshotExpectedBatches.length > 0) {
+      const snapExp = getSessionSnapshotExpected(session);
+      if ((session.stageScope || 'all') !== 'all' && snapExp.length > 0) {
         const scopedExp = getSessionExpectedBatches(session);
         mSnap.expectedBatches = scopedExp.length;
         mSnap.expectedQty = scopedExp.reduce((s, b) => s + Number(b.expectedQty != null ? b.expectedQty : (b.initialQty || 0)), 0);
         const inScopeVerified = Math.max(0, mSnap.expectedBatches - Number(mSnap.missingBatches || 0));
+        mSnap.inScopeVerified = inScopeVerified;
         mSnap.pctComplete = Math.min(100, Math.round((inScopeVerified / (mSnap.expectedBatches || 1)) * 100));
       }
       return mSnap;
     }
 
+    const allBatches = DB.Batches.all();
+    const records = DB.AuditRecords.bySession(session.id);
+    const allStageRecs = DB.StageRecords.all();
+    const cacheSig = `${allBatches.length}|${records.length}|${allStageRecs.length}|${session.updatedAt || ''}|${session.startedAt || ''}|${session.stageScope || 'all'}`;
+
     let sessionCache = cachedExpectedBatchesBySession[session.id];
-    if (sessionCache && sessionCache.metrics && !forceRecompute) {
+    if (sessionCache && sessionCache.metrics && sessionCache.sig === cacheSig && !forceRecompute) {
       return sessionCache.metrics;
     }
 
     // Index StageRecords by batchId once
-    const allStageRecs = DB.StageRecords.all();
     const stageRecsMap = {};
     for (let i = 0; i < allStageRecs.length; i++) {
       const r = allStageRecs[i];
@@ -399,7 +554,6 @@ const StockAuditModule = (() => {
       batchQtyMap[b.id] = qty;
     }
 
-    const records = DB.AuditRecords.bySession(session.id);
     const verifiedBatchIds = new Set(records.map(r => r.batchId).filter(Boolean));
     const verifiedBatchNos = new Set(records.map(r => (r.batchNo || '').trim().toLowerCase()));
 
@@ -429,8 +583,9 @@ const StockAuditModule = (() => {
 
     // Missing batches list:
     let missingList = [];
-    if (session.status === 'completed' && Array.isArray(session.snapshotMissingList) && session.snapshotMissingList.length > 0 && !forceRecompute) {
-      missingList = session.snapshotMissingList;
+    const frozenMissing = session.status === 'completed' ? getSessionSnapshotMissing(session) : [];
+    if (session.status === 'completed' && frozenMissing.length > 0 && !forceRecompute) {
+      missingList = frozenMissing;
     } else {
       missingList = expectedBatches.filter(b => !verifiedBatchIds.has(b.id) && !verifiedBatchNos.has((b.batchNo || '').trim().toLowerCase()));
     }
@@ -466,6 +621,7 @@ const StockAuditModule = (() => {
     };
 
     cachedExpectedBatchesBySession[session.id] = {
+      sig: cacheSig,
       expectedBatches,
       expectedQty,
       batchQtyMap,
@@ -530,6 +686,12 @@ const StockAuditModule = (() => {
     const inScopeVerified = Math.max(0, m.expectedBatches - m.missingBatches);
     m.inScopeVerified = inScopeVerified;
     m.pctComplete = Math.min(100, Math.round((inScopeVerified / totalTarget) * 100));
+    if (sessionCache.sig) {
+      const allBatches = DB.Batches.all();
+      const records = DB.AuditRecords.bySession(session.id);
+      const allStageRecs = DB.StageRecords.all();
+      sessionCache.sig = `${allBatches.length}|${records.length}|${allStageRecs.length}|${session.updatedAt || ''}|${session.startedAt || ''}|${session.stageScope || 'all'}`;
+    }
   }
 
   // ── Main Render ────────────────────────────────────────────
@@ -1261,7 +1423,7 @@ const StockAuditModule = (() => {
             ${records.length > 0 ? `
               <tfoot>
                 <tr class="font-bold" style="background:rgba(0,0,0,0.03);">
-                  <td colspan="6" style="text-align:right;">TOTALS:</td>
+                  <td colspan="7" style="text-align:right;">TOTALS:</td>
                   <td>${formatNum(totalExpected)}</td>
                   <td class="text-success">${formatNum(totalCounted)}</td>
                   <td class="${totalVariance < 0 ? 'text-danger' : (totalVariance > 0 ? 'text-warning' : 'text-muted')}">${totalVariance > 0 ? '+' : ''}${formatNum(totalVariance)}</td>
@@ -1781,6 +1943,13 @@ const StockAuditModule = (() => {
   }
 
   function renderSessionsTab() {
+    if (!isFetchingCrossAuditRecords && typeof DB !== 'undefined' && DB.AuditRecords && typeof DB.AuditRecords.fetchAll === 'function') {
+      isFetchingCrossAuditRecords = true;
+      DB.AuditRecords.fetchAll().then(() => {
+        if (activeTab === 'sessions') render();
+      }).catch(err => console.warn("Session history audit fetch error:", err));
+    }
+
     const allSessions = DB.AuditSessions.all().sort((a, b) => {
       if (a.status === 'in_progress' && b.status !== 'in_progress') return -1;
       if (a.status !== 'in_progress' && b.status === 'in_progress') return 1;
@@ -1862,7 +2031,7 @@ const StockAuditModule = (() => {
 
                 const verifiedCellHtml = s.status === 'completed' && sMetrics.expectedBatches
                   ? `<div class="font-semibold text-success">${sMetrics.verifiedBatches} / ${sMetrics.expectedBatches} batches</div><div class="text-xs text-muted font-normal">${sMetrics.pctComplete}% complete (${sMetrics.missingBatches} missing)</div>`
-                  : `<div class="font-semibold text-success">${recs.length} batches</div>`;
+                  : `<div class="font-semibold text-success">${recs.length} / ${sMetrics.expectedBatches} batches</div><div class="text-xs text-muted font-normal">${sMetrics.pctComplete}% complete (${sMetrics.missingBatches} remaining)</div>`;
 
                 return `
                   <tr class="${isCurrent ? 'bg-primary-light font-semibold' : ''}" style="${isCurrent ? 'border-left:4px solid var(--accent-blue);' : ''}">
@@ -2125,8 +2294,8 @@ const StockAuditModule = (() => {
                 </div>
                 <div>
                   <span class="text-xs text-muted font-semibold uppercase">Expected Qty / Value</span>
-                  <div class="font-bold text-danger">${formatNum(b.initialQty)} pcs</div>
-                  <div class="text-xs text-muted">Est. ₹${formatNum(Math.round(Number(b.initialQty||0) * unitPrice))}</div>
+                  <div class="font-bold text-danger">${formatNum(getBatchExpectedQty(b))} pcs</div>
+                  <div class="text-xs text-muted">Est. ₹${formatNum(Math.round(getBatchExpectedQty(b) * unitPrice))}</div>
                 </div>
               </div>
             </div>
@@ -3141,7 +3310,25 @@ const StockAuditModule = (() => {
     }
   }
 
+  let isFinalizingSession = false;
+
+  function toSnapshotBatchEntry(b, session, batchQtyMap) {
+    return {
+      id: b.id,
+      batchNo: b.batchNo || '',
+      jmrefNo: b.jmrefNo || '',
+      partNo: b.partNo || '',
+      currentStage: b.currentStage || session.stageScope || '',
+      status: b.status || 'active',
+      initialQty: Number(b.initialQty) || 0,
+      expectedQty: Number(b.expectedQty != null ? b.expectedQty : (batchQtyMap[b.id] != null ? batchQtyMap[b.id] : getBatchExpectedQty(b))) || 0,
+      productionDate: b.productionDate || '',
+      internalBatchNo: b.internalBatchNo || null
+    };
+  }
+
   async function finalizeSession(sessionId) {
+    if (isFinalizingSession) return;
     const session = DB.AuditSessions.find(sessionId);
     if (!session) return;
 
@@ -3161,61 +3348,78 @@ const StockAuditModule = (() => {
 
     if (!confirm(confirmMsg)) return;
 
+    isFinalizingSession = true;
     const completedAt = new Date().toISOString();
 
-    // 1. Snapshot expected batches with compact status & count (omit bulky text fields to keep doc lightweight)
-    const snapshotExpectedBatches = expectedBatches.map(b => ({
-      id: b.id,
-      batchNo: b.batchNo || '',
-      jmrefNo: b.jmrefNo || '',
-      partNo: b.partNo || '',
-      currentStage: b.currentStage || session.stageScope || '',
-      status: b.status || 'active',
-      initialQty: Number(b.initialQty) || 0,
-      expectedQty: Number(b.expectedQty != null ? b.expectedQty : (batchQtyMap[b.id] != null ? batchQtyMap[b.id] : getBatchExpectedQty(b))) || 0,
-      productionDate: b.productionDate || '',
-      internalBatchNo: b.internalBatchNo || null
-    }));
+    const snapshotExpectedEntries = expectedBatches.map(b => toSnapshotBatchEntry(b, session, batchQtyMap));
+    const snapshotMissingEntries = (metrics.missingList || []).map(b => toSnapshotBatchEntry(b, session, batchQtyMap));
 
-    // 2. Snapshot missing batches with compact status & count
-    const snapshotMissingList = (metrics.missingList || []).map(b => ({
-      id: b.id,
-      batchNo: b.batchNo || '',
-      jmrefNo: b.jmrefNo || '',
-      partNo: b.partNo || '',
-      currentStage: b.currentStage || session.stageScope || '',
-      status: b.status || 'active',
-      initialQty: Number(b.initialQty) || 0,
-      expectedQty: Number(b.expectedQty != null ? b.expectedQty : (batchQtyMap[b.id] != null ? batchQtyMap[b.id] : getBatchExpectedQty(b))) || 0,
-      productionDate: b.productionDate || '',
-      internalBatchNo: b.internalBatchNo || null
-    }));
+    const safeMetricNum = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : (Number.isFinite(Number(v)) ? Number(v) : 0);
 
-    // 3. Snapshot clean metrics
+    // Snapshot clean metrics (all guaranteed finite numbers)
     const cleanMetrics = {
-      expectedBatches: metrics.expectedBatches,
-      expectedQty: metrics.expectedQty,
-      verifiedBatches: metrics.verifiedBatches,
-      verifiedQty: metrics.verifiedQty,
-      exactMatches: metrics.exactMatches,
-      varianceBatches: metrics.varianceBatches,
-      stageMismatches: metrics.stageMismatches,
-      missingBatches: metrics.missingBatches,
-      missingQty: metrics.missingQty,
-      netVarianceQty: metrics.netVarianceQty,
-      netVarianceValue: metrics.netVarianceValue,
-      pctComplete: metrics.pctComplete
+      expectedBatches: safeMetricNum(metrics.expectedBatches),
+      expectedQty: safeMetricNum(metrics.expectedQty),
+      verifiedBatches: safeMetricNum(metrics.verifiedBatches),
+      verifiedQty: safeMetricNum(metrics.verifiedQty),
+      exactMatches: safeMetricNum(metrics.exactMatches),
+      varianceBatches: safeMetricNum(metrics.varianceBatches),
+      stageMismatches: safeMetricNum(metrics.stageMismatches),
+      missingBatches: safeMetricNum(metrics.missingBatches),
+      missingQty: safeMetricNum(metrics.missingQty),
+      netVarianceQty: safeMetricNum(metrics.netVarianceQty),
+      netVarianceValue: safeMetricNum(metrics.netVarianceValue),
+      pctComplete: safeMetricNum(metrics.pctComplete),
+      inScopeVerified: safeMetricNum(metrics.inScopeVerified)
     };
 
+    const updPayload = {
+      status: 'completed',
+      completedAt: completedAt,
+      snapshotAt: completedAt,
+      metrics: cleanMetrics,
+      snapshotExpectedBatches: [],
+      snapshotMissingList: [],
+      snapshotExpectedCompact: null,
+      snapshotMissingCompact: null,
+      snapshotMissingIdsCompact: null,
+      snapshotPartial: false,
+      snapshotTruncated: false
+    };
+
+    // Use legacy object arrays only for small sessions (<= 300 total items);
+    // for larger sessions, encode expected batches as a single compact JSON tuple string
+    // and store missing batch IDs as a tiny ID list (avoids duplicating all batch data and stays well under Firestore 1 MiB & 40k index limits).
+    const totalEntries = snapshotExpectedEntries.length + snapshotMissingEntries.length;
+    if (totalEntries <= 300) {
+      updPayload.snapshotExpectedBatches = snapshotExpectedEntries;
+      updPayload.snapshotMissingList = snapshotMissingEntries;
+    } else {
+      updPayload.snapshotExpectedCompact = encodeSnapshotCompact(snapshotExpectedEntries);
+      updPayload.snapshotMissingIdsCompact = JSON.stringify(snapshotMissingEntries.map(b => b.id).filter(Boolean));
+    }
+
+    // Strict Firestore size guard accounting for existing session fields + protobuf overhead
+    if (estimateFirestoreBytes({ ...session, ...updPayload }) > 650000) {
+      if (updPayload.snapshotExpectedBatches.length > 0 || updPayload.snapshotMissingList.length > 0) {
+        updPayload.snapshotExpectedBatches = [];
+        updPayload.snapshotMissingList = [];
+        updPayload.snapshotExpectedCompact = encodeSnapshotCompact(snapshotExpectedEntries);
+        updPayload.snapshotMissingIdsCompact = JSON.stringify(snapshotMissingEntries.map(b => b.id).filter(Boolean));
+      }
+      if (estimateFirestoreBytes({ ...session, ...updPayload }) > 650000) {
+        updPayload.snapshotExpectedCompact = null;
+        updPayload.snapshotMissingIdsCompact = null;
+        updPayload.snapshotMissingCompact = encodeSnapshotCompact(snapshotMissingEntries);
+        updPayload.snapshotPartial = true;
+      }
+      if (estimateFirestoreBytes({ ...session, ...updPayload }) > 650000) {
+        updPayload.snapshotMissingCompact = null;
+        updPayload.snapshotTruncated = true;
+      }
+    }
+
     try {
-      const updPayload = {
-        status: 'completed',
-        completedAt: completedAt,
-        snapshotAt: completedAt,
-        metrics: cleanMetrics,
-        snapshotExpectedBatches,
-        snapshotMissingList
-      };
       if (typeof DB.AuditSessions.updateAsync === 'function') {
         await DB.AuditSessions.updateAsync(sessionId, updPayload);
       } else {
@@ -3240,6 +3444,8 @@ const StockAuditModule = (() => {
     } catch (err) {
       console.error('Finalize audit session error:', err);
       showToast('Could not finalize audit session online: ' + (err.message || err), 'error');
+    } finally {
+      isFinalizingSession = false;
     }
   }
 
@@ -3252,7 +3458,12 @@ const StockAuditModule = (() => {
         completedAt: null,
         snapshotAt: null,
         snapshotExpectedBatches: [],
-        snapshotMissingList: []
+        snapshotMissingList: [],
+        snapshotExpectedCompact: null,
+        snapshotMissingCompact: null,
+        snapshotMissingIdsCompact: null,
+        snapshotPartial: false,
+        snapshotTruncated: false
       };
       if (typeof DB.AuditSessions.updateAsync === 'function') {
         await DB.AuditSessions.updateAsync(sessionId, updPayload);
@@ -3412,7 +3623,8 @@ const StockAuditModule = (() => {
     const missingBatchMap = new Map();
     allSessions.forEach(sess => {
       const sMetrics = getSessionMetrics(sess);
-      const mList = (sess.status === 'completed' && sess.snapshotMissingList) ? sess.snapshotMissingList : (sMetrics.missingList || []);
+      const snapMissing = sess.status === 'completed' ? getSessionSnapshotMissing(sess) : [];
+      const mList = snapMissing.length > 0 ? snapMissing : (sMetrics.missingList || []);
       mList.forEach(b => {
         const id = b.id;
         if (!id) return;
@@ -3548,7 +3760,8 @@ const StockAuditModule = (() => {
       const missingBatchMap = new Map();
       allSessions.forEach(sess => {
         const sMetrics = getSessionMetrics(sess);
-        const mList = (sess.status === 'completed' && sess.snapshotMissingList) ? sess.snapshotMissingList : (sMetrics.missingList || []);
+        const snapMissing = sess.status === 'completed' ? getSessionSnapshotMissing(sess) : [];
+        const mList = snapMissing.length > 0 ? snapMissing : (sMetrics.missingList || []);
         mList.forEach(b => {
           const key = b.id || (b.batchNo || '').trim().toLowerCase();
           if (!key) return;
@@ -3571,7 +3784,8 @@ const StockAuditModule = (() => {
         return;
       }
       const metrics = getSessionMetrics(session);
-      rawMissing = (session.status === 'completed' && session.snapshotMissingList) ? session.snapshotMissingList : (metrics.missingList || []);
+      const snapMissing = session.status === 'completed' ? getSessionSnapshotMissing(session) : [];
+      rawMissing = snapMissing.length > 0 ? snapMissing : (metrics.missingList || []);
     }
 
     // Index audit records
@@ -3987,6 +4201,11 @@ const StockAuditModule = (() => {
     changePageMissing: (page) => { missingCurrentPage = page; render(); },
     getAuditProdAgeConfig,
     getBatchProductionAge,
+    getBatchExpectedQty,
+    getSessionSnapshotExpected,
+    getSessionSnapshotMissing,
+    isExcludedAuditBatch,
+    normalizeAuditDateStr,
     invalidateSessionCache: (sessionId) => {
       if (sessionId) delete cachedExpectedBatchesBySession[sessionId];
       else cachedExpectedBatchesBySession = {};

@@ -1202,6 +1202,9 @@ const App = (() => {
               AdminModule.refreshBatchTable();
             }
           } else if (!activeModal && typeof MODULE_MAP[currentModule] === 'function') {
+            if (currentModule === 'stock-audit' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.invalidateSessionCache === 'function') {
+              StockAuditModule.invalidateSessionCache();
+            }
             // Preserve focused search/filter input state so updates never stall or drop silently
             const savedFocus = activeInput && activeEl.id ? {
               id: activeEl.id,
@@ -1248,7 +1251,7 @@ const App = (() => {
           MouldTrackingModule.render();
         }
       } else if ((table === 'auditSessions' || table === 'auditRecords') && currentModule === 'stock-audit') {
-        if (table === 'auditRecords' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.invalidateSessionCache === 'function') {
+        if (typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.invalidateSessionCache === 'function') {
           StockAuditModule.invalidateSessionCache();
         }
         const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
@@ -2656,20 +2659,22 @@ const App = (() => {
         const localChildren = getChildBatchesSync(b);
         renderGenealogyModalContent(b, localParent, localChildren);
 
-        // Background asynchronous cloud sync with short timeout to catch any new records
+        // Background asynchronous cloud sync with short timeout to catch latest batch stage & records
         if (typeof DB !== 'undefined') {
           Promise.all([
+            withTimeout(DB.Batches?.refreshFromCloud ? DB.Batches.refreshFromCloud(b.id) : null, 2500),
             withTimeout(DB.StageRecords?.fetchByBatch ? DB.StageRecords.fetchByBatch(b.id) : null, 2500),
             withTimeout(DB.LossTracker?.fetchByBatch ? DB.LossTracker.fetchByBatch(b.id) : null, 2500),
             withTimeout(DB.RecheckTracker?.fetchByBatch ? DB.RecheckTracker.fetchByBatch(b.id) : null, 2500),
             withTimeout(DB.RejectionTracker?.fetchByBatch ? DB.RejectionTracker.fetchByBatch(b.id) : null, 2500),
             withTimeout(getParentBatch(b), 2500),
             withTimeout(getChildBatches(b), 2500)
-          ]).then(([sRecs, lRecs, rcRecs, rjRecs, remoteParent, remoteChildren]) => {
+          ]).then(([remoteBatch, sRecs, lRecs, rcRecs, rjRecs, remoteParent, remoteChildren]) => {
             if (modal && !modal.classList.contains('hidden')) {
+              const updatedBatch = remoteBatch || (DB.Batches?.find ? DB.Batches.find(b.id) : null) || b;
               const updatedParent = remoteParent || localParent;
               const updatedChildren = (remoteChildren && remoteChildren.length) ? remoteChildren : localChildren;
-              renderGenealogyModalContent(b, updatedParent, updatedChildren);
+              renderGenealogyModalContent(updatedBatch, updatedParent, updatedChildren);
             }
           }).catch(console.warn);
         }

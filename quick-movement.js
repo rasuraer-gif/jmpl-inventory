@@ -7,6 +7,7 @@ const QuickMovementModule = (() => {
   let _inputQty = 0;
   let _nextStage = '';
   let activeSearch = '';
+  let _isProcessingMove = false;
 
   const STAGE_LABELS = {
     production: 'Production (Moulding)',
@@ -66,10 +67,15 @@ const QuickMovementModule = (() => {
     if (mouldConfig && mouldConfig.stages && mouldConfig.stages.length) {
       const enabledStages = mouldConfig.stages.filter(s => s.enabled !== false);
       const curIdx = enabledStages.findIndex(s => s.key === current);
-      if (curIdx !== -1 && curIdx < enabledStages.length - 1) {
-        return enabledStages[curIdx + 1].key;
-      }
-      if (curIdx === enabledStages.length - 1) {
+      if (curIdx !== -1) {
+        // Skip duplicate consecutive stage entries matching current so a batch never moves to itself
+        let nextIdx = curIdx + 1;
+        while (nextIdx < enabledStages.length && enabledStages[nextIdx].key === current) {
+          nextIdx++;
+        }
+        if (nextIdx < enabledStages.length) {
+          return enabledStages[nextIdx].key;
+        }
         if (current === 'visual') return 'quality';
         return 'store';
       }
@@ -189,22 +195,43 @@ const QuickMovementModule = (() => {
     }
   }
 
-  function lookupBatch() {
-    const val = (document.getElementById('quick-batch-search')?.value || '').trim();
-    if (!val) {
+  async function findAndOpenBatch(rawQuery, notFoundPrefix = 'Batch not found: ') {
+    const clean = (rawQuery || '').trim();
+    if (!clean) {
       showToast('Please scan or enter a batch number', 'warning');
       return;
     }
-    const b = DB.Batches.all().find(x => x.batchNo && x.batchNo.toLowerCase() === val.toLowerCase());
+
+    let b = DB.Batches.all().find(x => x.batchNo && x.batchNo.toLowerCase() === clean.toLowerCase());
+    if (!b && DB.Batches.fetchRemoteByNo) {
+      b = await DB.Batches.fetchRemoteByNo(clean).catch(() => null);
+    }
     if (!b) {
-      showToast('Batch not found: ' + val, 'error');
+      showToast(notFoundPrefix + clean, 'error');
       return;
     }
+
+    // Refresh authoritative Cloud batch state & stageRecords before rendering movement form
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      try {
+        const [fresh] = await Promise.all([
+          DB.Batches.refreshFromCloud ? DB.Batches.refreshFromCloud(b.id) : Promise.resolve(b),
+          DB.StageRecords?.fetchByBatch ? DB.StageRecords.fetchByBatch(b.id) : Promise.resolve([])
+        ]);
+        if (fresh) b = fresh;
+      } catch (e) {}
+    }
+
     if (b.status !== 'active') {
-      showToast(`Batch ${b.batchNo} is already completed or inactive`, 'warning');
+      showToast(`Batch ${b.batchNo} is already ${b.status || 'inactive'} (stage: ${b.currentStage})`, 'warning');
       return;
     }
     setActiveBatch(b);
+  }
+
+  function lookupBatch() {
+    const val = (document.getElementById('quick-batch-search')?.value || '').trim();
+    return findAndOpenBatch(val, 'Batch not found: ');
   }
 
   function startScan() {
@@ -215,12 +242,7 @@ const QuickMovementModule = (() => {
     Scanner.start('quick-batch-search', (scannedText) => {
       const clean = (scannedText || '').trim();
       if (!clean) return;
-      const b = DB.Batches.all().find(x => x.batchNo && x.batchNo.toLowerCase() === clean.toLowerCase());
-      if (b) {
-        setActiveBatch(b);
-      } else {
-        showToast('Scanned batch not found: ' + clean, 'error');
-      }
+      findAndOpenBatch(clean, 'Scanned batch not found: ');
     });
   }
 
@@ -392,10 +414,15 @@ const QuickMovementModule = (() => {
   }
 
   async function processMove() {
-    if (!_activeBatch) return;
+    if (!_activeBatch || _isProcessingMove) return;
 
     if (typeof DB !== 'undefined' && DB.isOnline && !DB.isOnline()) {
       showToast("Cloud Connection Required: Cannot move batch while offline. Please check your internet connection.", "error");
+      return;
+    }
+
+    if (!_nextStage || _nextStage === _activeBatch.currentStage) {
+      showToast(`Invalid target stage (${_nextStage || 'none'}) for batch ${_activeBatch.batchNo}. Please refresh and retry.`, 'error');
       return;
     }
 
@@ -429,14 +456,15 @@ const QuickMovementModule = (() => {
       }
     }
 
+    _isProcessingMove = true;
     const session = typeof Auth !== 'undefined' ? Auth.getSession() : null;
     const currentUserId = session?.userId || session?.id || session?.username || 'admin';
     const currentUserName = session?.name || session?.username || 'Admin';
     const dateStr = new Date().toISOString().slice(0, 10);
     const b = _activeBatch;
 
-    const moveBtn = document.querySelector('#quick-batch-form-area .btn-teal, #quick-batch-form-area button[onclick*="processMove"]');
-    const originalBtnHtml = moveBtn ? moveBtn.innerHTML : '⚡ Confirm &amp; Move Stage';
+    const moveBtn = document.querySelector('#quick-batch-form-area button[type="submit"], #quick-batch-form-area .btn-primary, #quick-batch-form-area .btn-teal, #quick-batch-form-area button[onclick*="processMove"]');
+    const originalBtnHtml = moveBtn ? moveBtn.innerHTML : '⚡ Submit &amp; Advance Stage';
     if (moveBtn) {
       moveBtn.disabled = true;
       moveBtn.innerHTML = '⏳ Saving to Cloud...';
@@ -552,6 +580,7 @@ const QuickMovementModule = (() => {
       console.error("Quick movement error:", err);
       showToast(`Failed to move batch: ${err.message}`, 'error');
     } finally {
+      _isProcessingMove = false;
       if (moveBtn) {
         moveBtn.disabled = false;
         moveBtn.innerHTML = originalBtnHtml;
@@ -570,4 +599,4 @@ const QuickMovementModule = (() => {
   };
 })();
 
-window.QuickMovementModule = QuickMovementModule;
+window.QuickMovementModule = QuickMovementModule;}
