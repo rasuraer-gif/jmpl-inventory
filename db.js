@@ -957,14 +957,24 @@ const DB = (() => {
           saveLocal('tasks');
           triggerDataChange('tasks');
         }
-      } else if (moduleId === 'stock-audit') {
-        _loadedModules.add(moduleId);
-        const snap = await db.collection('auditSessions').get().catch(() => null);
-        if (snap && snap.docs) {
-          cache.auditSessions = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-          rebuildIndexesForTable('auditSessions');
-          saveLocal('auditSessions');
-          triggerDataChange('auditSessions');
+      } else if (moduleId === 'stock-audit' || moduleId === 'report_stock_audit' || moduleId === 'report_audit_missing') {
+        _loadedModules.add('stock-audit');
+        if (!_auditSessionsListener && typeof db.collection === 'function') {
+          _auditSessionsListener = db.collection('auditSessions').onSnapshot(snap => {
+            if (!snap || !snap.docs) return;
+            cache.auditSessions = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            rebuildIndexesForTable('auditSessions');
+            saveLocal('auditSessions');
+            triggerDataChange('auditSessions');
+          }, err => console.warn('[DB] auditSessions listener warning:', err));
+        } else {
+          const snap = await db.collection('auditSessions').get().catch(() => null);
+          if (snap && snap.docs) {
+            cache.auditSessions = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            rebuildIndexesForTable('auditSessions');
+            saveLocal('auditSessions');
+            triggerDataChange('auditSessions');
+          }
         }
       } else if (moduleId === 'stock') {
         _loadedModules.add(moduleId);
@@ -2288,7 +2298,8 @@ const DB = (() => {
 
   const STRICT_ONLINE_TABLES = new Set([
     'batches', 'stageRecords', 'lossTracker', 'rejectionTracker',
-    'recheckTracker', 'deliveryChallans', 'productionRecords', 'sales'
+    'recheckTracker', 'deliveryChallans', 'productionRecords', 'sales',
+    'auditSessions'
   ]);
 
   function publishBatchSyncSignal(cloudOps, nowIso) {
@@ -4481,6 +4492,7 @@ const DB = (() => {
 
   let _activeAuditSessionListener = null;
   let _activeAuditSessionId = null;
+  let _auditSessionsListener = null;
 
   const AuditRecords = {
     all: () => getAll('auditRecords'),

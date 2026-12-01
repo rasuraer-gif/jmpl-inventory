@@ -3041,7 +3041,7 @@ const StockAuditModule = (() => {
     }
   }
 
-  function submitNewSession() {
+  async function submitNewSession() {
     const title = (document.getElementById('new-audit-title')?.value || '').trim();
     const scopeVal = document.getElementById('new-audit-scope')?.value || 'all';
     const stageSelect = document.getElementById('new-audit-stage');
@@ -3080,22 +3080,29 @@ const StockAuditModule = (() => {
       notes
     };
 
-    const newRec = DB.AuditSessions.insert(sessionObj);
-    currentSessionId = newRec.id;
-    const userKey = getCurrentUserKey();
-    try { localStorage.setItem(`jmpl_audit_active_session_${userKey}`, currentSessionId); } catch (e) {}
-    pinnedAuditingStage = stageScope !== 'all' ? stageScope : 'auto';
+    try {
+      const newRec = typeof DB.AuditSessions.insertAsync === 'function'
+        ? await DB.AuditSessions.insertAsync(sessionObj)
+        : DB.AuditSessions.insert(sessionObj);
+      currentSessionId = newRec.id;
+      const userKey = getCurrentUserKey();
+      try { localStorage.setItem(`jmpl_audit_active_session_${userKey}`, currentSessionId); } catch (e) {}
+      pinnedAuditingStage = stageScope !== 'all' ? stageScope : 'auto';
 
-    if (typeof DB !== 'undefined' && DB.AuditRecords && typeof DB.AuditRecords.fetchBySession === 'function') {
-      DB.AuditRecords.fetchBySession(currentSessionId);
+      if (typeof DB !== 'undefined' && DB.AuditRecords && typeof DB.AuditRecords.fetchBySession === 'function') {
+        DB.AuditRecords.fetchBySession(currentSessionId);
+      }
+
+      closeModal('modal-audit-new-session');
+      showToast('New stock audit session started and synced online!', 'success');
+      render();
+    } catch (err) {
+      console.error('Start audit session error:', err);
+      showToast('Could not start audit session online: ' + (err.message || err), 'error');
     }
-
-    closeModal('modal-audit-new-session');
-    showToast('New stock audit session started!', 'success');
-    render();
   }
 
-  function finalizeSession(sessionId) {
+  async function finalizeSession(sessionId) {
     const session = DB.AuditSessions.find(sessionId);
     if (!session) return;
 
@@ -3163,44 +3170,64 @@ const StockAuditModule = (() => {
       pctComplete: metrics.pctComplete
     };
 
-    DB.AuditSessions.update(sessionId, {
-      status: 'completed',
-      completedAt: completedAt,
-      snapshotAt: completedAt,
-      metrics: cleanMetrics,
-      snapshotExpectedBatches,
-      snapshotMissingList
-    });
+    try {
+      const updPayload = {
+        status: 'completed',
+        completedAt: completedAt,
+        snapshotAt: completedAt,
+        metrics: cleanMetrics,
+        snapshotExpectedBatches,
+        snapshotMissingList
+      };
+      if (typeof DB.AuditSessions.updateAsync === 'function') {
+        await DB.AuditSessions.updateAsync(sessionId, updPayload);
+      } else {
+        DB.AuditSessions.update(sessionId, updPayload);
+      }
 
-    delete cachedExpectedBatchesBySession[sessionId];
+      delete cachedExpectedBatchesBySession[sessionId];
 
-    showToast('Audit session closed and finalized! Current status & count permanently recorded. ✅', 'success');
-    render();
+      showToast('Audit session closed and finalized! Current status & count permanently recorded. ✅', 'success');
+      render();
 
-    // Check for stage mismatches and prompt for Plant Head Stage Realignment
-    const records = DB.AuditRecords.bySession(sessionId);
-    const unrealigned = records.filter(r => (r.verificationStatus === 'stage_mismatch' || (r.scannedStage && r.expectedStage && r.scannedStage !== r.expectedStage)) && !r.stageRealigned);
-    if (unrealigned.length > 0) {
-      setTimeout(() => {
-        if (confirm(`Audit Finalized!\n\nThere are ${unrealigned.length} batch(es) physically verified in different stages than recorded in the system.\n\nWould you like to open Plant Head Sign-Off to Sync Physical Floor Stages now?`)) {
-          openStageRealignmentModal(sessionId);
-        }
-      }, 350);
+      // Check for stage mismatches and prompt for Plant Head Stage Realignment
+      const records = DB.AuditRecords.bySession(sessionId);
+      const unrealigned = records.filter(r => (r.verificationStatus === 'stage_mismatch' || (r.scannedStage && r.expectedStage && r.scannedStage !== r.expectedStage)) && !r.stageRealigned);
+      if (unrealigned.length > 0) {
+        setTimeout(() => {
+          if (confirm(`Audit Finalized!\n\nThere are ${unrealigned.length} batch(es) physically verified in different stages than recorded in the system.\n\nWould you like to open Plant Head Sign-Off to Sync Physical Floor Stages now?`)) {
+            openStageRealignmentModal(sessionId);
+          }
+        }, 350);
+      }
+    } catch (err) {
+      console.error('Finalize audit session error:', err);
+      showToast('Could not finalize audit session online: ' + (err.message || err), 'error');
     }
   }
 
-  function reopenSession(sessionId) {
+  async function reopenSession(sessionId) {
     if (!confirm('Re-open this audit session for scanning?')) return;
-    DB.AuditSessions.update(sessionId, {
-      status: 'in_progress',
-      completedAt: null
-    });
-    delete cachedExpectedBatchesBySession[sessionId];
-    currentSessionId = sessionId;
-    const userKey = getCurrentUserKey();
-    try { localStorage.setItem(`jmpl_audit_active_session_${userKey}`, currentSessionId); } catch (e) {}
-    showToast('Audit session reopened!', 'info');
-    render();
+    try {
+      const updPayload = {
+        status: 'in_progress',
+        completedAt: null
+      };
+      if (typeof DB.AuditSessions.updateAsync === 'function') {
+        await DB.AuditSessions.updateAsync(sessionId, updPayload);
+      } else {
+        DB.AuditSessions.update(sessionId, updPayload);
+      }
+      delete cachedExpectedBatchesBySession[sessionId];
+      currentSessionId = sessionId;
+      const userKey = getCurrentUserKey();
+      try { localStorage.setItem(`jmpl_audit_active_session_${userKey}`, currentSessionId); } catch (e) {}
+      showToast('Audit session reopened!', 'info');
+      render();
+    } catch (err) {
+      console.error('Reopen audit session error:', err);
+      showToast('Could not re-open audit session online: ' + (err.message || err), 'error');
+    }
   }
 
   async function deleteSession(sessionId) {

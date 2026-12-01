@@ -1044,9 +1044,9 @@ const App = (() => {
       }
     }
 
-    // Trigger on-demand background fetch for module-specific data (force refresh for tasks so updates always show)
+    // Trigger on-demand background fetch for module-specific data (force refresh for tasks & stock-audit so active updates always show)
     if (typeof DB !== 'undefined' && typeof DB.ensureModuleLoaded === 'function') {
-      const forceModuleSync = (moduleId === 'task-tracking');
+      const forceModuleSync = (moduleId === 'task-tracking' || moduleId === 'stock-audit');
       DB.ensureModuleLoaded(moduleId, forceModuleSync).then(() => {
         if (moduleId === 'stock-audit' && currentModule === 'stock-audit' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.render === 'function') {
           StockAuditModule.render();
@@ -1247,7 +1247,8 @@ const App = (() => {
           MouldTrackingModule.render();
         }
       } else if (table === 'auditSessions' && currentModule === 'stock-audit') {
-        if (typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.render === 'function') {
+        const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
+        if (!activeModal && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.render === 'function') {
           StockAuditModule.render();
         }
       } else if (table === 'tasks' && currentModule === 'task-tracking') {
