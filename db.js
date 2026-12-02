@@ -254,9 +254,12 @@ const DB = (() => {
     }, 1500);
   }
 
+  const DELTA_SYNC_KEY = 'jmpl_last_delta_sync_iso';
   let _lastSnapshotAt = {};
   let _lastDeltaSinceIso = null;
+  try { _lastDeltaSinceIso = localStorage.getItem(DELTA_SYNC_KEY) || null; } catch (e) {}
   let _lastDeltaRunMs = 0;
+  let _lastLocalCommitAt = 0;
   let _deltaSyncPromise = null;
   let _batchSyncFallbackTimer = null;
   const _recentLocalBatchSyncMarks = new Map();
@@ -270,7 +273,10 @@ const DB = (() => {
       const u = items[i] && items[i].updatedAt;
       if (typeof u === 'string' && u <= ceilingIso && u > maxIso) maxIso = u;
     }
-    if (maxIso) _lastDeltaSinceIso = maxIso;
+    if (maxIso && maxIso !== _lastDeltaSinceIso) {
+      _lastDeltaSinceIso = maxIso;
+      try { localStorage.setItem(DELTA_SYNC_KEY, maxIso); } catch (e) {}
+    }
   }
 
   function buildBatchSyncSignalPayload(cloudOps, nowIso) {
@@ -319,6 +325,38 @@ const DB = (() => {
     }
   }
 
+  async function fetchBatchWithRestFallback(bid) {
+    if (_firestoreSdkBroken) {
+      return await getDocViaRestFallback('batches', bid);
+    }
+    try {
+      const snap = await Promise.race([
+        db.collection('batches').doc(bid).get({ source: 'server' }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('stream timeout')), 3500))
+      ]);
+      return { exists: snap.exists, id: snap.id, data: snap.exists ? { id: snap.id, ...snap.data() } : null };
+    } catch (err) {
+      if (isSdkAssertionError(err)) _firestoreSdkBroken = true;
+      return await getDocViaRestFallback('batches', bid).catch(() => null);
+    }
+  }
+
+  async function fetchStageRecordsByBatchWithRestFallback(bid) {
+    if (_firestoreSdkBroken) {
+      return await queryCollectionWhereViaRestFallback('stageRecords', 'batchId', 'EQUAL', bid);
+    }
+    try {
+      const snap = await Promise.race([
+        db.collection('stageRecords').where('batchId', '==', bid).get({ source: 'server' }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('stream timeout')), 3500))
+      ]);
+      return snap && snap.docs ? snap.docs.map(d => ({ id: d.id, ...d.data() })) : [];
+    } catch (err) {
+      if (isSdkAssertionError(err)) _firestoreSdkBroken = true;
+      return await queryCollectionWhereViaRestFallback('stageRecords', 'batchId', 'EQUAL', bid).catch(() => []);
+    }
+  }
+
   async function syncSpecificBatchesFromCloud(batchIds) {
     if (!db || !Array.isArray(batchIds) || batchIds.length === 0) return 0;
     let changedCount = 0;
@@ -327,29 +365,28 @@ const DB = (() => {
     const uniqueIds = [...new Set(batchIds.filter(Boolean))].slice(0, 15);
     await Promise.all(uniqueIds.map(async bid => {
       try {
-        const [bSnap, srSnap] = await Promise.all([
-          db.collection('batches').doc(bid).get({ source: 'server' }).catch(() => null),
-          db.collection('stageRecords').where('batchId', '==', bid).get({ source: 'server' }).catch(() => null)
+        const [bRes, srDocs] = await Promise.all([
+          fetchBatchWithRestFallback(bid),
+          fetchStageRecordsByBatchWithRestFallback(bid)
         ]);
-        if (bSnap && bSnap.exists) {
-          const docData = { id: bSnap.id, ...bSnap.data() };
+        if (bRes && bRes.exists && bRes.data) {
+          const docData = bRes.data;
           if (!isTestEntity(docData, 'batches')) {
-            const existing = (idIndex.batches && idIndex.batches.get(bSnap.id)) || findById('batches', bSnap.id);
+            const existing = (idIndex.batches && idIndex.batches.get(docData.id)) || findById('batches', docData.id);
             if (!existing || existing.updatedAt !== docData.updatedAt || existing.currentStage !== docData.currentStage || existing.status !== docData.status || existing.isArchived !== docData.isArchived) {
-              applyRemoteDocToCache('batches', bSnap.id, docData);
+              applyRemoteDocToCache('batches', docData.id, docData);
               batchesChanged = true;
               changedCount++;
             }
             recordMaxUpdatedAt([docData]);
           }
         }
-        if (srSnap && srSnap.docs) {
-          srSnap.forEach(doc => {
-            const srData = { id: doc.id, ...doc.data() };
+        if (Array.isArray(srDocs) && srDocs.length > 0) {
+          srDocs.forEach(srData => {
             if (isTestEntity(srData, 'stageRecords')) return;
-            const existingSr = idIndex.stageRecords && idIndex.stageRecords.get(doc.id);
+            const existingSr = idIndex.stageRecords && idIndex.stageRecords.get(srData.id);
             if (!existingSr || existingSr.updatedAt !== srData.updatedAt) {
-              applyRemoteDocToCache('stageRecords', doc.id, srData);
+              applyRemoteDocToCache('stageRecords', srData.id, srData);
               srChanged = true;
               changedCount++;
             }
@@ -371,98 +408,116 @@ const DB = (() => {
     return changedCount;
   }
 
+  async function fetchUpdatedDocsDelta(table, sinceIso) {
+    if (!db) return [];
+    if (_firestoreSdkBroken) {
+      return await queryCollectionWhereViaRestFallback(table, 'updatedAt', 'GREATER_THAN', sinceIso).catch(() => []);
+    }
+    try {
+      const snap = await Promise.race([
+        db.collection(table).where('updatedAt', '>', sinceIso).get({ source: 'server' }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('stream timeout')), 3500))
+      ]);
+      return snap && snap.docs ? snap.docs.map(d => ({ id: d.id, ...d.data() })) : [];
+    } catch (err) {
+      if (isSdkAssertionError(err)) _firestoreSdkBroken = true;
+      return await queryCollectionWhereViaRestFallback(table, 'updatedAt', 'GREATER_THAN', sinceIso).catch(() => []);
+    }
+  }
+
+  function mergeDeltaDocsIntoCache(table, docs, shouldUpdateRow) {
+    if (!Array.isArray(docs) || docs.length === 0) return 0;
+    if (!cache[table]) cache[table] = [];
+    const tMap = idIndex[table] || new Map();
+    let changed = 0;
+    for (let i = 0; i < docs.length; i++) {
+      const docData = docs[i];
+      if (!docData || isTestEntity(docData, table)) continue;
+      recordMaxUpdatedAt([docData]);
+      const existing = tMap.get(docData.id);
+      if (existing) {
+        if (shouldUpdateRow(existing, docData)) {
+          Object.assign(existing, docData);
+          changed++;
+        }
+      } else {
+        cache[table].push(docData);
+        changed++;
+      }
+    }
+    if (changed > 0) {
+      rebuildIndexesForTable(table);
+      saveLocal(table);
+      triggerDataChange(table);
+    }
+    return changed;
+  }
+
   /**
-   * Incremental cloud delta sync for batches & stageRecords:
+   * Incremental cloud delta sync for batches, stageRecords & department-relevant deltas:
    * Fetches only docs updated since the last sync (-90s safety overlap, clock-skew guarded),
    * costing ~0-5 Firestore reads on navigation/transaction instead of thousands.
    */
-  async function syncBatchesDeltaAsync(force = false) {
-    if (!db || !isInitialized) return { updated: 0 };
+  async function syncBatchesDeltaAsync(force = false, opts = {}) {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return { updated: 0 };
-    if (_deltaSyncPromise) return _deltaSyncPromise;
-
+    if (!db && typeof waitForDb === 'function') {
+      await waitForDb(2500);
+    }
+    if (!db) return { updated: 0 };
     const nowMs = Date.now();
+    if (_deltaSyncPromise) {
+      if (force && (nowMs - _lastDeltaRunMs) > 250) {
+        return _deltaSyncPromise.then(() => syncBatchesDeltaAsync(true, opts));
+      }
+      return _deltaSyncPromise;
+    }
     if (!force && (nowMs - _lastDeltaRunMs) < 500) {
       return { updated: 0, throttled: true };
     }
     _lastDeltaRunMs = nowMs;
 
-    const parsedBaseMs = _lastDeltaSinceIso ? new Date(_lastDeltaSinceIso).getTime() : (nowMs - 5 * 60 * 1000);
-    const safeBaseMs = Number.isFinite(parsedBaseMs) ? Math.min(parsedBaseMs, nowMs) : (nowMs - 5 * 60 * 1000);
+    const defaultLookbackMs = 24 * 60 * 60 * 1000;
+    const minWindowMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+    const parsedBaseMs = _lastDeltaSinceIso ? new Date(_lastDeltaSinceIso).getTime() : (nowMs - defaultLookbackMs);
+    const safeBaseMs = Number.isFinite(parsedBaseMs) ? Math.max(minWindowMs, Math.min(parsedBaseMs, nowMs)) : (nowMs - defaultLookbackMs);
     const sinceIso = new Date(Math.max(0, safeBaseMs - 90000)).toISOString();
+
+    const moduleId = opts && opts.moduleId ? String(opts.moduleId) : '';
+    const extraTables = [];
+    if (moduleId === 'store') extraTables.push('sales');
+    if (moduleId === 'visual' || moduleId === 'visual-loss-reprocess' || moduleId === 'quality') {
+      extraTables.push('lossTracker', 'recheckTracker', 'rejectionTracker');
+    }
 
     _deltaSyncPromise = (async () => {
       let updatedCount = 0;
       try {
-        const [bSnap, srSnap] = await Promise.all([
-          db.collection('batches').where('updatedAt', '>', sinceIso).get({ source: 'server' }).catch(() => null),
-          db.collection('stageRecords').where('updatedAt', '>', sinceIso).get({ source: 'server' }).catch(() => null)
-        ]);
+        const queries = [
+          fetchUpdatedDocsDelta('batches', sinceIso),
+          fetchUpdatedDocsDelta('stageRecords', sinceIso),
+          fetchUpdatedDocsDelta('productionRecords', sinceIso),
+          ...extraTables.map(t => fetchUpdatedDocsDelta(t, sinceIso))
+        ];
+        const results = await Promise.all(queries);
+        const [bDocs, srDocs, prDocs] = results;
 
-        let batchesChanged = false;
-        if (bSnap && bSnap.docs && bSnap.docs.length > 0) {
-          const bMap = idIndex.batches || new Map();
-          bSnap.forEach(doc => {
-            const docData = { id: doc.id, ...doc.data() };
-            if (isTestEntity(docData, 'batches')) return;
-            recordMaxUpdatedAt([docData]);
-            const existing = bMap.get(doc.id);
-            if (existing) {
-              if (
-                existing.updatedAt !== docData.updatedAt ||
-                existing.currentStage !== docData.currentStage ||
-                existing.status !== docData.status ||
-                existing.isArchived !== docData.isArchived ||
-                existing.vendorId !== docData.vendorId ||
-                existing.remainingQty !== docData.remainingQty ||
-                existing.initialQty !== docData.initialQty ||
-                existing.currentQty !== docData.currentQty ||
-                existing.recheckCount !== docData.recheckCount ||
-                existing.rackLocation !== docData.rackLocation
-              ) {
-                Object.assign(existing, docData);
-                batchesChanged = true;
-                updatedCount++;
-              }
-            } else {
-              cache.batches.push(docData);
-              batchesChanged = true;
-              updatedCount++;
-            }
-          });
-        }
+        updatedCount += mergeDeltaDocsIntoCache('stageRecords', srDocs, (existing, docData) => existing.updatedAt !== docData.updatedAt);
+        updatedCount += mergeDeltaDocsIntoCache('productionRecords', prDocs, (existing, docData) => existing.updatedAt !== docData.updatedAt);
+        updatedCount += mergeDeltaDocsIntoCache('batches', bDocs, (existing, docData) => (
+          existing.updatedAt !== docData.updatedAt ||
+          existing.currentStage !== docData.currentStage ||
+          existing.status !== docData.status ||
+          existing.isArchived !== docData.isArchived ||
+          existing.vendorId !== docData.vendorId ||
+          existing.remainingQty !== docData.remainingQty ||
+          existing.initialQty !== docData.initialQty ||
+          existing.currentQty !== docData.currentQty ||
+          existing.recheckCount !== docData.recheckCount ||
+          existing.rackLocation !== docData.rackLocation
+        ));
 
-        let srChanged = false;
-        if (srSnap && srSnap.docs && srSnap.docs.length > 0) {
-          const srMap = idIndex.stageRecords || new Map();
-          srSnap.forEach(doc => {
-            const docData = { id: doc.id, ...doc.data() };
-            if (isTestEntity(docData, 'stageRecords')) return;
-            recordMaxUpdatedAt([docData]);
-            const existing = srMap.get(doc.id);
-            if (existing) {
-              if (existing.updatedAt !== docData.updatedAt) {
-                Object.assign(existing, docData);
-                srChanged = true;
-                updatedCount++;
-              }
-            } else {
-              cache.stageRecords.push(docData);
-              srChanged = true;
-              updatedCount++;
-            }
-          });
-        }
-
-        if (srChanged) {
-          rebuildIndexesForTable('stageRecords');
-          saveLocal('stageRecords');
-          triggerDataChange('stageRecords');
-        }
-        if (batchesChanged) {
-          rebuildIndexesForTable('batches');
-          saveLocal('batches');
-          triggerDataChange('batches');
+        for (let i = 0; i < extraTables.length; i++) {
+          updatedCount += mergeDeltaDocsIntoCache(extraTables[i], results[3 + i], (existing, docData) => existing.updatedAt !== docData.updatedAt);
         }
       } catch (err) {
         console.warn('[DB] syncBatchesDeltaAsync warning:', err.message);
@@ -670,6 +725,130 @@ const DB = (() => {
     }
   }
 
+  function upsertBucketItem(bucketMap, key, id, row) {
+    if (!key) return;
+    let bucket = bucketMap.get(key);
+    if (!bucket) {
+      bucket = [];
+      bucketMap.set(key, bucket);
+    }
+    const idx = bucket.findIndex(item => item && item.id === id);
+    if (idx >= 0) bucket[idx] = row;
+    else bucket.push(row);
+  }
+
+  function removeBucketItem(bucketMap, key, id) {
+    if (!key) return;
+    const bucket = bucketMap.get(key);
+    if (!bucket || bucket.length === 0) return;
+    const idx = bucket.findIndex(item => item && item.id === id);
+    if (idx >= 0) bucket.splice(idx, 1);
+  }
+
+  function applyIncrementalIndexMutation(table, type, id, row, prevRow) {
+    if (!idIndex[table]) {
+      rebuildIndexesForTable(table);
+      return;
+    }
+    const tableIdMap = idIndex[table];
+    if (type === 'delete') {
+      tableIdMap.delete(id);
+    } else if (row && row.id) {
+      tableIdMap.set(row.id, row);
+    }
+
+    if (table === 'batches') {
+      const wipStageSet = new Set(['production','cryogenic','deflashing','waiting-trimming','trimming','post-curing','waiting-visual','visual','gauge','quality']);
+      if (prevRow) {
+        if (prevRow.currentStage) {
+          removeBucketItem(batchesByStageIndex, prevRow.currentStage, id);
+        }
+        activeBatchesMap.delete(id);
+        const wipIdx = activeWipBatches.findIndex(b => b && b.id === id);
+        if (wipIdx >= 0) activeWipBatches.splice(wipIdx, 1);
+        if (type === 'delete') {
+          const oldNo = prevRow.batchNo ? String(prevRow.batchNo).trim() : '';
+          if (oldNo) {
+            if (batchesByNoIndex.get(oldNo) === prevRow) batchesByNoIndex.delete(oldNo);
+            if (batchesByNoIndex.get(oldNo.toUpperCase()) === prevRow) batchesByNoIndex.delete(oldNo.toUpperCase());
+            const firstPart = oldNo.split(' ')[0];
+            if (firstPart && batchesByNoIndex.get(firstPart) === prevRow) batchesByNoIndex.delete(firstPart);
+          }
+          if (prevRow.internalBatchNo != null) {
+            const oldIb = String(prevRow.internalBatchNo).trim();
+            if (batchesByNoIndex.get(oldIb) === prevRow) batchesByNoIndex.delete(oldIb);
+          }
+        }
+      }
+      if (type !== 'delete' && row) {
+        const bNo = row.batchNo ? String(row.batchNo).trim() : '';
+        const isRec = bNo && (bNo.includes('-REC-') || bNo.includes('REC'));
+        if (bNo) {
+          batchesByNoIndex.set(bNo, row);
+          batchesByNoIndex.set(bNo.toUpperCase(), row);
+          const firstPart = bNo.split(' ')[0];
+          if (firstPart && (!batchesByNoIndex.has(firstPart) || batchesByNoIndex.get(firstPart)?.id === id)) {
+            batchesByNoIndex.set(firstPart, row);
+          }
+        }
+        if (row.internalBatchNo != null) {
+          batchesByNoIndex.set(String(row.internalBatchNo).trim(), row);
+        }
+        if (row.status === 'active' && !isRec && !row.isArchived && row.status !== 'missing') {
+          activeBatchesMap.set(row.id, row);
+          if (row.currentStage) {
+            upsertBucketItem(batchesByStageIndex, row.currentStage, row.id, row);
+            if (wipStageSet.has(row.currentStage)) {
+              activeWipBatches.push(row);
+            }
+          }
+        }
+      }
+    } else if (table === 'master') {
+      if (type === 'delete') {
+        rebuildIndexesForTable('master');
+        return;
+      }
+      if (row && row.jmrefNo) {
+        const norm = String(row.jmrefNo).trim().replace(/^JMREF[\s\-_]*/i, '').replace(/^JM[\s\-_]*/i, '').toUpperCase();
+        masterByJmrefIndex.set(norm, row);
+        masterByJmrefIndex.set(String(row.jmrefNo).trim(), row);
+      }
+    } else if (table === 'stageRecords') {
+      if (prevRow) {
+        if (prevRow.batchId && (type === 'delete' || !row || row.batchId !== prevRow.batchId)) {
+          removeBucketItem(stageRecordsByBatchIndex, prevRow.batchId, id);
+        }
+        if (prevRow.stage && (type === 'delete' || !row || row.stage !== prevRow.stage)) {
+          removeBucketItem(stageRecordsByStageIndex, prevRow.stage, id);
+        }
+      }
+      if (type !== 'delete' && row) {
+        if (row.batchId) upsertBucketItem(stageRecordsByBatchIndex, row.batchId, row.id, row);
+        if (row.stage) upsertBucketItem(stageRecordsByStageIndex, row.stage, row.id, row);
+      }
+    } else if (table === 'lossTracker') {
+      if (prevRow) {
+        if (prevRow.batchId && (type === 'delete' || !row || row.batchId !== prevRow.batchId)) {
+          removeBucketItem(lossTrackerByBatchIndex, prevRow.batchId, id);
+        }
+        if (prevRow.stage && (type === 'delete' || !row || row.stage !== prevRow.stage)) {
+          removeBucketItem(lossTrackerByStageIndex, prevRow.stage, id);
+        }
+      }
+      if (type !== 'delete' && row) {
+        if (row.batchId) upsertBucketItem(lossTrackerByBatchIndex, row.batchId, row.id, row);
+        if (row.stage) upsertBucketItem(lossTrackerByStageIndex, row.stage, row.id, row);
+      }
+    }
+
+    if (table === 'batches' || table === 'stageRecords' || table === 'master' || table === 'sales') {
+      _memoStoreInventory = null;
+      _memoStoreInventoryById.clear();
+      _memoStoreInventoryByJmref.clear();
+    }
+  }
+
   // Helper to load localStorage cache into memory on startup
   function loadLocalCache() {
     for (const key of Object.keys(cache)) {
@@ -783,13 +962,31 @@ const DB = (() => {
   function saveLocal(table) {
     if (_saveTimers[table]) clearTimeout(_saveTimers[table]);
     _saveTimers[table] = setTimeout(() => {
+      delete _saveTimers[table];
       writeTableToLocalStorage(table);
     }, 150);
   }
 
   function saveLocalImmediate(table) {
-    if (_saveTimers[table]) clearTimeout(_saveTimers[table]);
+    if (_saveTimers[table]) {
+      clearTimeout(_saveTimers[table]);
+      delete _saveTimers[table];
+    }
     writeTableToLocalStorage(table);
+  }
+
+  function flushPendingLocalSaves() {
+    Object.keys(_saveTimers).forEach(table => {
+      if (_saveTimers[table]) {
+        clearTimeout(_saveTimers[table]);
+        delete _saveTimers[table];
+        writeTableToLocalStorage(table);
+      }
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', flushPendingLocalSaves);
+    window.addEventListener('beforeunload', flushPendingLocalSaves);
   }
 
   // Synchronously load cache and defaults instantly (< 5ms) without waiting for network/cloud
@@ -1160,17 +1357,8 @@ const DB = (() => {
           if (staleIds.length === 0) return;
 
           if (_batchSyncFallbackTimer) clearTimeout(_batchSyncFallbackTimer);
-          _batchSyncFallbackTimer = setTimeout(() => {
-            const stillStale = staleIds.filter(bid => {
-              const signalUpdatedAt = marks[bid] || data.updatedAt || '';
-              if (_recentLocalBatchSyncMarks.get(bid) === signalUpdatedAt) return false;
-              const localBatch = (idIndex.batches && idIndex.batches.get(bid)) || findById('batches', bid);
-              return !localBatch || (signalUpdatedAt && localBatch.updatedAt !== signalUpdatedAt);
-            });
-            if (stillStale.length > 0) {
-              syncSpecificBatchesFromCloud(stillStale).catch(() => syncBatchesDeltaAsync(true).catch(() => {}));
-            }
-          }, 250);
+          _batchSyncFallbackTimer = null;
+          syncSpecificBatchesFromCloud(staleIds).catch(() => syncBatchesDeltaAsync(true).catch(() => {}));
         }, err => console.warn("[DB] Batch metadata sync listener warning:", err));
       } catch (e) {
         console.warn("[DB] Setup batch sync listener failed:", e);
@@ -1308,22 +1496,25 @@ const DB = (() => {
             const docId = change.doc.id;
             const docData = { id: docId, ...change.doc.data() };
 
-            if (change.type === 'added') {
-              if (tableIdMap && tableIdMap.has(docId)) {
-                const existing = tableIdMap.get(docId);
+            if (change.type === 'added' || change.type === 'modified') {
+              const existing = tableIdMap ? tableIdMap.get(docId) : null;
+              if (existing) {
+                const sameUpdatedAt = Boolean(existing.updatedAt && docData.updatedAt && existing.updatedAt === docData.updatedAt);
+                const sameBatchCore = table !== 'batches' || (
+                  existing.currentStage === docData.currentStage &&
+                  existing.status === docData.status &&
+                  existing.isArchived === docData.isArchived &&
+                  existing.remainingQty === docData.remainingQty &&
+                  existing.vendorId === docData.vendorId
+                );
                 Object.assign(existing, docData);
+                if (!(sameUpdatedAt && sameBatchCore)) {
+                  modifiedAny = true;
+                }
               } else {
                 currentTable.push(docData);
+                modifiedAny = true;
               }
-              modifiedAny = true;
-            } else if (change.type === 'modified') {
-              if (tableIdMap && tableIdMap.has(docId)) {
-                const existing = tableIdMap.get(docId);
-                Object.assign(existing, docData);
-              } else {
-                currentTable.push(docData);
-              }
-              modifiedAny = true;
             } else if (change.type === 'removed') {
               if (table === 'batches' && docData.status && docData.status !== 'active') {
                 // When an active batch transitions to completed/rejected, it leaves the status=='active' query.
@@ -1388,6 +1579,8 @@ const DB = (() => {
       };
 
       CORE_REALTIME_TABLES.forEach(table => setupTableListener(table, 0));
+      // Immediately fetch latest cloud deltas in parallel instead of waiting for WebChannel initial onSnapshot handshake
+      syncBatchesDeltaAsync(true).catch(() => {});
       if (typeof Batches !== 'undefined' && typeof Batches.fetchMissingBatchesFromCloud === 'function') {
         Batches.fetchMissingBatchesFromCloud();
       }
@@ -2175,6 +2368,44 @@ const DB = (() => {
 
   let _streamResetPromise = null;
   let _firestoreSdkBroken = false;
+  let _preferRestTransport = false;
+  let _restBlockedByAuth = false;
+
+  function hasRestConfig() {
+    if (_restBlockedByAuth) return false;
+    if (typeof window !== 'undefined' && window._JMPL_FORCE_SDK_ONLY) return false;
+    if (typeof fetch !== 'function') return false;
+    const cfg = (typeof JMPL_CONFIG !== 'undefined' && JMPL_CONFIG.firebaseConfig) ? JMPL_CONFIG.firebaseConfig : null;
+    if (!cfg || !cfg.projectId || !cfg.apiKey) return false;
+    // Keep SDK mock behavior intact in unit tests when db is not a real Firestore instance
+    if (db && typeof firebase !== 'undefined' && firebase.firestore && typeof firebase.firestore.Firestore === 'function') {
+      return (db instanceof firebase.firestore.Firestore) || Boolean(db.app && db.app.options);
+    }
+    return Boolean(db && db.app && db.app.options);
+  }
+
+  function isRestAuthFailure(err) {
+    const msg = String((err && err.message) || err || '');
+    return /\((401|403)\)/.test(msg);
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+    if (typeof AbortController === 'undefined') {
+      return await fetch(url, options);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error(`Cloud request timed out after ${timeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   function isSdkAssertionError(err) {
     const msg = String((err && err.message) || err || '').toLowerCase();
@@ -2237,7 +2468,7 @@ const DB = (() => {
       throw new Error('Firestore REST read fallback unavailable');
     }
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/${encodeURIComponent(table)}/${encodeURIComponent(id)}?key=${encodeURIComponent(cfg.apiKey)}`;
-    const resp = await fetch(url, { method: 'GET' });
+    const resp = await fetchWithTimeout(url, { method: 'GET' }, 5000);
     if (resp.status === 404) return { exists: false, id, data: null };
     if (!resp.ok) {
       const txt = await resp.text().catch(() => '');
@@ -2248,36 +2479,40 @@ const DB = (() => {
     return { exists: Boolean(decoded), id, data: decoded };
   }
 
-  async function queryBatchNoViaRestFallback(cleanUpper) {
+  async function queryCollectionWhereViaRestFallback(table, fieldPath, op, value, limit = null) {
     const cfg = (typeof JMPL_CONFIG !== 'undefined' && JMPL_CONFIG.firebaseConfig) ? JMPL_CONFIG.firebaseConfig : null;
     if (!cfg || !cfg.projectId || !cfg.apiKey || typeof fetch !== 'function') {
       throw new Error('Firestore REST query fallback unavailable');
     }
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents:runQuery?key=${encodeURIComponent(cfg.apiKey)}`;
-    const resp = await fetch(url, {
+    const structuredQuery = {
+      from: [{ collectionId: table }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath },
+          op,
+          value: toFirestoreRestValue(value)
+        }
+      }
+    };
+    if (limit) structuredQuery.limit = limit;
+    const resp = await fetchWithTimeout(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        structuredQuery: {
-          from: [{ collectionId: 'batches' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'batchNo' },
-              op: 'EQUAL',
-              value: { stringValue: cleanUpper }
-            }
-          },
-          limit: 1
-        }
-      })
-    });
+      body: JSON.stringify({ structuredQuery })
+    }, 6000);
     if (!resp.ok) {
       const txt = await resp.text().catch(() => '');
       throw new Error(`REST query failed (${resp.status}): ${txt.slice(0, 160)}`);
     }
     const rows = await resp.json();
-    const match = Array.isArray(rows) ? rows.find(r => r && r.document) : null;
-    return match ? decodeFirestoreRestDoc(match.document) : null;
+    if (!Array.isArray(rows)) return [];
+    return rows.filter(r => r && r.document).map(r => decodeFirestoreRestDoc(r.document)).filter(Boolean);
+  }
+
+  async function queryBatchNoViaRestFallback(cleanUpper) {
+    const docs = await queryCollectionWhereViaRestFallback('batches', 'batchNo', 'EQUAL', cleanUpper, 1);
+    return docs.length > 0 ? docs[0] : null;
   }
 
   function toFirestoreRestValue(val) {
@@ -2309,7 +2544,7 @@ const DB = (() => {
     }
     const baseDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/${encodeURIComponent(table)}/${encodeURIComponent(id)}`;
     if (operation === 'delete') {
-      const resp = await fetch(`${baseDocUrl}?key=${encodeURIComponent(cfg.apiKey)}`, { method: 'DELETE' });
+      const resp = await fetchWithTimeout(`${baseDocUrl}?key=${encodeURIComponent(cfg.apiKey)}`, { method: 'DELETE' }, 6000);
       if (!resp.ok && resp.status !== 404) {
         const txt = await resp.text().catch(() => '');
         throw new Error(`REST delete failed (${resp.status}): ${txt.slice(0, 160)}`);
@@ -2325,11 +2560,11 @@ const DB = (() => {
       maskParams.push(`updateMask.fieldPaths=${encodeURIComponent('`' + k.replace(/`/g, '') + '`')}`);
     }
     const url = `${baseDocUrl}?key=${encodeURIComponent(cfg.apiKey)}${maskParams.length ? '&' + maskParams.join('&') : ''}`;
-    const resp = await fetch(url, {
+    const resp = await fetchWithTimeout(url, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fields })
-    });
+    }, 6000);
     if (!resp.ok) {
       const txt = await resp.text().catch(() => '');
       throw new Error(`REST write failed (${resp.status}): ${txt.slice(0, 200)}`);
@@ -2366,11 +2601,11 @@ const DB = (() => {
         }
         return writeObj;
       });
-      const resp = await fetch(url, {
+      const resp = await fetchWithTimeout(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ writes })
-      });
+      }, 12000);
       if (!resp.ok) {
         const txt = await resp.text().catch(() => '');
         throw new Error(`REST batch commit failed (${resp.status}): ${txt.slice(0, 200)}`);
@@ -2408,16 +2643,29 @@ const DB = (() => {
     };
 
     const executeOp = async () => {
-      if (_firestoreSdkBroken) {
-        return await writeDocViaRestFallback(table, id, operation === 'delete' ? null : resolvePayload(), operation);
+      if (hasRestConfig() || _firestoreSdkBroken || _preferRestTransport) {
+        try {
+          return await writeDocViaRestFallback(table, id, operation === 'delete' ? null : resolvePayload(), operation);
+        } catch (restErr) {
+          if (isRestAuthFailure(restErr)) {
+            _restBlockedByAuth = true;
+            return await runSingleWrite();
+          }
+          throw restErr;
+        }
       }
       try {
-        return await runSingleWrite();
+        const sdkTimeoutMs = table === 'auditSessions' ? 8000 : 2500;
+        return await Promise.race([
+          runSingleWrite(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('stream timeout')), sdkTimeoutMs))
+        ]);
       } catch (err) {
         if (isSdkAssertionError(err)) {
           _firestoreSdkBroken = true;
         }
         if (isRecoverableStreamError(err) || isSdkAssertionError(err)) {
+          _preferRestTransport = true;
           console.warn(`[DB] Firestore write REST fallback on ${table}/${id}:`, err.message);
           return await writeDocViaRestFallback(table, id, operation === 'delete' ? null : resolvePayload(), operation);
         }
@@ -2440,7 +2688,7 @@ const DB = (() => {
       triggerSyncStateChange(table, false);
     });
 
-    const timeoutMs = table === 'auditSessions' ? 25000 : 12000;
+    const timeoutMs = table === 'auditSessions' ? 15000 : 8000;
     const timeoutPromise = new Promise((resolve, reject) => {
       setTimeout(async () => {
         if (!opFinished) {
@@ -2648,13 +2896,14 @@ const DB = (() => {
       await syncDocToCloud(table, id, docData, 'set');
       dequeuePendingSync(table, id);
       const existingIdx = cache[table].findIndex(r => r.id === id);
+      const prevRow = existingIdx >= 0 ? cache[table][existingIdx] : null;
       if (existingIdx >= 0) {
         cache[table][existingIdx] = row;
       } else {
         cache[table].push(row);
       }
-      rebuildIndexesForTable(table);
-      saveLocalImmediate(table);
+      applyIncrementalIndexMutation(table, 'upsert', id, row, prevRow);
+      saveLocal(table);
       if (table === 'batches' || table === 'stageRecords') {
         recordMaxUpdatedAt([row]);
         publishBatchSyncSignal([{ table, id, docData }], nowIso);
@@ -2732,9 +2981,10 @@ const DB = (() => {
     if (strictOnline && db) {
       await syncDocToCloud(table, id, docDataUpdate, 'set');
       dequeuePendingSync(table, id);
+      const prevRow = cache[table][index];
       cache[table][index] = updatedRow;
-      rebuildIndexesForTable(table);
-      saveLocalImmediate(table);
+      applyIncrementalIndexMutation(table, 'upsert', id, updatedRow, prevRow);
+      saveLocal(table);
       if (table === 'batches' || table === 'stageRecords') {
         recordMaxUpdatedAt([updatedRow]);
         publishBatchSyncSignal([{ table, id, docData: docDataUpdate }], nowIso);
@@ -2781,9 +3031,10 @@ const DB = (() => {
       }
       await syncDocToCloud(table, id, null, 'delete');
       dequeuePendingSync(table, id);
+      const prevRow = findById(table, id) || cache[table].find(r => r && r.id === id) || null;
       cache[table] = cache[table].filter(r => r.id !== id);
-      rebuildIndexesForTable(table);
-      saveLocalImmediate(table);
+      applyIncrementalIndexMutation(table, 'delete', id, null, prevRow);
+      saveLocal(table);
       triggerDataChange(table);
       return;
     }
@@ -2898,23 +3149,43 @@ const DB = (() => {
     // Pre-flight live Cloud Firestore guards (prevent stale multi-user overwrites & duplicate batch numbers)
     if (db && requireOnline) {
       const guardChecks = [];
+      const useRestPreFlight = () => hasRestConfig() || _firestoreSdkBroken || _preferRestTransport;
       for (const op of ops) {
         if (op.type === 'update' && op.table === 'batches' && op.id && (op.expectedStage !== undefined || op.expectedStatus !== undefined)) {
           guardChecks.push((async () => {
             let exists = false;
             let cloudData = null;
-            if (_firestoreSdkBroken) {
-              const res = await getDocViaRestFallback('batches', op.id);
-              exists = res.exists;
-              cloudData = res.data;
+            const readViaSdk = async () => {
+              const snap = await Promise.race([
+                db.collection('batches').doc(op.id).get({ source: 'server' }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('stream timeout')), 1200))
+              ]);
+              return { exists: snap.exists, data: snap.exists ? { id: snap.id, ...snap.data() } : null };
+            };
+            if (useRestPreFlight()) {
+              try {
+                const res = await getDocViaRestFallback('batches', op.id);
+                exists = res.exists;
+                cloudData = res.data;
+              } catch (restErr) {
+                if (isRestAuthFailure(restErr)) {
+                  _restBlockedByAuth = true;
+                  const sdkRes = await readViaSdk();
+                  exists = sdkRes.exists;
+                  cloudData = sdkRes.data;
+                } else {
+                  throw restErr;
+                }
+              }
             } else {
               try {
-                const snap = await db.collection('batches').doc(op.id).get({ source: 'server' });
-                exists = snap.exists;
-                cloudData = exists ? { id: snap.id, ...snap.data() } : null;
+                const sdkRes = await readViaSdk();
+                exists = sdkRes.exists;
+                cloudData = sdkRes.data;
               } catch (err) {
                 if (isSdkAssertionError(err)) _firestoreSdkBroken = true;
                 if (isSdkAssertionError(err) || isRecoverableStreamError(err)) {
+                  _preferRestTransport = true;
                   console.warn('[DB] Pre-flight guard REST fallback for batch', op.id, err.message);
                   const res = await getDocViaRestFallback('batches', op.id);
                   exists = res.exists;
@@ -2932,7 +3203,7 @@ const DB = (() => {
             if (stageMismatch || statusMismatch) {
               applyRemoteDocToCache('batches', cloudData.id, cloudData);
               rebuildIndexesForTable('batches');
-              saveLocalImmediate('batches');
+              saveLocal('batches');
               recordMaxUpdatedAt([cloudData]);
               triggerDataChange('batches');
               throw new Error(`Batch ${cloudData.batchNo || op.id} was already moved to "${cloudData.currentStage}" (${cloudData.status}) by another user. Screen refreshed.`);
@@ -2944,18 +3215,35 @@ const DB = (() => {
           const cleanUpper = String(op.record.batchNo).trim().toUpperCase();
           guardChecks.push((async () => {
             let existingCloudData = null;
-            if (_firestoreSdkBroken) {
-              existingCloudData = await queryBatchNoViaRestFallback(cleanUpper);
+            const queryViaSdk = async () => {
+              const dupSnap = await Promise.race([
+                db.collection('batches').where('batchNo', '==', cleanUpper).limit(1).get({ source: 'server' }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('stream timeout')), 1200))
+              ]);
+              if (dupSnap && !dupSnap.empty) {
+                const existingDoc = dupSnap.docs[0];
+                return { id: existingDoc.id, ...existingDoc.data() };
+              }
+              return null;
+            };
+            if (useRestPreFlight()) {
+              try {
+                existingCloudData = await queryBatchNoViaRestFallback(cleanUpper);
+              } catch (restErr) {
+                if (isRestAuthFailure(restErr)) {
+                  _restBlockedByAuth = true;
+                  existingCloudData = await queryViaSdk();
+                } else {
+                  throw restErr;
+                }
+              }
             } else {
               try {
-                const dupSnap = await db.collection('batches').where('batchNo', '==', cleanUpper).limit(1).get({ source: 'server' });
-                if (dupSnap && !dupSnap.empty) {
-                  const existingDoc = dupSnap.docs[0];
-                  existingCloudData = { id: existingDoc.id, ...existingDoc.data() };
-                }
+                existingCloudData = await queryViaSdk();
               } catch (err) {
                 if (isSdkAssertionError(err)) _firestoreSdkBroken = true;
                 if (isSdkAssertionError(err) || isRecoverableStreamError(err)) {
+                  _preferRestTransport = true;
                   console.warn('[DB] Duplicate check REST fallback for batchNo', cleanUpper, err.message);
                   existingCloudData = await queryBatchNoViaRestFallback(cleanUpper);
                 } else {
@@ -2966,7 +3254,7 @@ const DB = (() => {
             if (existingCloudData) {
               applyRemoteDocToCache('batches', existingCloudData.id, existingCloudData);
               rebuildIndexesForTable('batches');
-              saveLocalImmediate('batches');
+              saveLocal('batches');
               triggerDataChange('batches');
               throw new Error(`Duplicate Batch Blocked: Batch No "${cleanUpper}" already exists in Cloud database!`);
             }
@@ -3088,16 +3376,30 @@ const DB = (() => {
         const allRestOps = syncSignal
           ? [...cloudOps, { table: 'metadata', id: 'batch_sync', operation: 'set', docData: syncSignal }]
           : cloudOps;
-        if (_firestoreSdkBroken) {
-          await commitBatchViaRestFallback(allRestOps);
+        if (hasRestConfig() || _firestoreSdkBroken || _preferRestTransport) {
+          try {
+            await commitBatchViaRestFallback(allRestOps);
+          } catch (restErr) {
+            if (isRestAuthFailure(restErr)) {
+              _restBlockedByAuth = true;
+              await runBatchWrites();
+            } else {
+              throw restErr;
+            }
+          }
         } else {
           try {
-            await runBatchWrites();
+            const sdkBatchTimeoutMs = Math.max(2200, Math.ceil(cloudOps.length / 400) * 2200);
+            await Promise.race([
+              runBatchWrites(),
+              new Promise((_, reject) => setTimeout(() => reject(new Error('stream timeout')), sdkBatchTimeoutMs))
+            ]);
           } catch (err) {
             if (isSdkAssertionError(err)) {
               _firestoreSdkBroken = true;
             }
             if (isRecoverableStreamError(err) || isSdkAssertionError(err)) {
+              _preferRestTransport = true;
               console.warn('[DB] Firestore batch REST fallback:', err.message);
               await commitBatchViaRestFallback(allRestOps);
             } else {
@@ -3139,25 +3441,35 @@ const DB = (() => {
       enqueuePendingSyncMany(cloudOps);
     }
 
-    // Apply mutations to local cache & save immediately ONLY after cloud confirmation (or offline backup mode)
+    // Apply mutations to local cache & update indexes incrementally without blocking UI thread
+    const useIncrementalIdx = stagedMutations.length <= 25;
     for (const mut of stagedMutations) {
       const tbl = mut.table;
       if (!cache[tbl]) cache[tbl] = [];
+      let prevRow = null;
       if (mut.type === 'delete') {
+        prevRow = findById(tbl, mut.id) || cache[tbl].find(r => r && r.id === mut.id) || null;
         cache[tbl] = cache[tbl].filter(r => r && r.id !== mut.id);
       } else {
         const idx = cache[tbl].findIndex(r => r && r.id === mut.id);
+        prevRow = idx >= 0 ? cache[tbl][idx] : null;
         if (idx >= 0) cache[tbl][idx] = mut.row;
         else cache[tbl].push(mut.row);
         if (tbl === 'batches' || tbl === 'stageRecords') {
           recordMaxUpdatedAt([mut.row]);
         }
       }
+      if (useIncrementalIdx) {
+        applyIncrementalIndexMutation(tbl, mut.type === 'delete' ? 'delete' : 'upsert', mut.id, mut.row, prevRow);
+      }
     }
 
+    _lastLocalCommitAt = Date.now();
     for (const table of touchedTables) {
-      rebuildIndexesForTable(table);
-      saveLocalImmediate(table);
+      if (!useIncrementalIdx) {
+        rebuildIndexesForTable(table);
+      }
+      saveLocal(table);
       triggerDataChange(table);
     }
 
@@ -5591,7 +5903,7 @@ const DB = (() => {
 
   return {
     initLocal, init, reconnect, ping: pingCloud, isConnected: () => _connectionHealthy, isOnline, assertOnline, onSyncStateChange, onDataChange, genId, seedDefaults, clearTable,
-    insertAsync, updateAsync, removeAsync, commitBatchAsync, syncBatchesDeltaAsync, fetchHistoricalForReport, ensureModuleLoaded, refreshMasterData, notifyMasterSync,
+    insertAsync, updateAsync, removeAsync, commitBatchAsync, syncBatchesDeltaAsync, getLastLocalCommitAt: () => _lastLocalCommitAt, fetchHistoricalForReport, ensureModuleLoaded, refreshMasterData, notifyMasterSync,
     Users, Master, Subcontractors, Vendors, Operators, Inspectors,
     Batches, StageRecords, LossTracker, RejectionTracker,
     RecheckTracker, StockUploads, Sales, StoreInventory,

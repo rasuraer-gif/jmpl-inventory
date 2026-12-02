@@ -1658,6 +1658,7 @@ window.QuickMovementHandler = (() => {
   },
 
   submitStageMove: async function() {
+    const run = async () => {
     const batchId = document.getElementById('qm-exec-batch-id')?.value;
     const nextStageKey = document.getElementById('qm-exec-next-stage')?.value;
     const vendorId = document.getElementById('qm-exec-vendor-id')?.value;
@@ -1785,7 +1786,13 @@ window.QuickMovementHandler = (() => {
       });
     }
 
-    await DB.commitBatchAsync(qmOps);
+    try {
+      await DB.commitBatchAsync(qmOps);
+    } catch (err) {
+      console.error('Quick movement commit error:', err);
+      showToast('Could not move batch: ' + (err.message || err), 'error');
+      return;
+    }
 
     showToast(`⚡ Batch ${batch.batchNo} moved from ${STAGE_LABELS[fromStage] || fromStage} ➔ ${STAGE_LABELS[nextStageKey] || nextStageKey}!`, 'success');
 
@@ -1795,8 +1802,15 @@ window.QuickMovementHandler = (() => {
     if (detailsEl) detailsEl.style.display = 'none';
 
     if (window.App && typeof App.navigate === 'function' && App.current) {
-      try { App.navigate(App.current); } catch(e) {}
+      try {
+        if (App.clearPendingRefresh) App.clearPendingRefresh();
+        App.navigate(App.current);
+      } catch(e) {}
     }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#quick-move-scanner-modal .btn-success', '⏳ Moving...', run)
+      : run();
   }
 };
 })();

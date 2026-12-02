@@ -603,6 +603,7 @@ const VisualModule = (() => {
     }
   }
   async function process() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('vis-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -835,6 +836,7 @@ const VisualModule = (() => {
       } else {
         showToast('Sub-batch created and moved to ' + (STAGE_LABELS[destination] || destination), 'success');
       }
+      if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
       render();
       return;
     }
@@ -1027,14 +1029,20 @@ const VisualModule = (() => {
       document.getElementById('vis-process-modal').classList.add('hidden');
       showToast('Batch moved to ' + (STAGE_LABELS[destination] || destination), 'success');
     }
-    render();
     if (window.App && typeof App.navigate === 'function' && App.current) {
+      if (App.clearPendingRefresh) App.clearPendingRefresh();
       App.navigate(App.current);
+    } else {
+      render();
     }
   } catch (err) {
     console.error("Visual process error:", err);
     showToast("Could not process batch: " + (err.message || err), "error");
   }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#vis-process-modal .modal-footer .btn-teal', '⏳ Moving...', run)
+      : run();
 }
 
   function openReject(batchId) {

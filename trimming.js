@@ -532,6 +532,7 @@ const TrimmingModule = (() => {
     }
   }
   async function process() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('trim-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -681,6 +682,7 @@ const TrimmingModule = (() => {
 
       document.getElementById('trim-process-modal').classList.add('hidden');
       showToast('Sub-batch created and moved to ' + (STAGE_LABELS[destination] || destination), 'success');
+      if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
       render();
       return;
     }
@@ -693,11 +695,16 @@ const TrimmingModule = (() => {
     await DB.commitBatchAsync(ops);
     document.getElementById('trim-process-modal').classList.add('hidden');
     showToast('Batch moved to ' + (STAGE_LABELS[destination] || destination), 'success');
+    if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
     render();
   } catch (err) {
     console.error("Trimming process error:", err);
     showToast("Could not process batch: " + (err.message || err), "error");
   }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#trim-move-btn', '⏳ Moving...', run)
+      : run();
 }
   function openReject(batchId) {
     const b = DB.Batches.find(batchId)||{};

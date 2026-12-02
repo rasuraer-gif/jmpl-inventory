@@ -440,6 +440,7 @@ const DeflashingModule = (() => {
     }
   }
   async function process() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('de-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -592,11 +593,16 @@ const DeflashingModule = (() => {
     await DB.commitBatchAsync(ops);
     document.getElementById('de-process-modal').classList.add('hidden');
     showToast('Batch moved to ' + (STAGE_LABELS[destination] || destination), 'success');
+    if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
     App.navigate(App.current);
   } catch (err) {
     console.error("Deflashing process error:", err);
     showToast("Could not process batch: " + (err.message || err), "error");
   }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#def-process-modal .modal-footer .btn-amber', '⏳ Moving...', run)
+      : run();
 }
   function openReject(batchId) {
     const b = DB.Batches.find(batchId)||{};

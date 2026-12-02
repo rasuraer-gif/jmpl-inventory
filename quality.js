@@ -773,6 +773,7 @@ const QualityModule = (() => {
   }
 
   async function passBatch() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('qf-pass-batch-id').value;
       const checkBatch = DB.Batches.find(batchId);
@@ -902,11 +903,16 @@ const QualityModule = (() => {
 
       document.getElementById('qf-pass-modal').classList.add('hidden');
       showToast('Batch passed to Store! Quality Final inspection saved.', 'success');
+      if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
       App.navigate(App.current);
     } catch (err) {
       console.error("QC Final pass error:", err);
       showToast("Could not pass batch: " + (err.message || err), "error");
     }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#qf-pass-modal .modal-footer .btn-teal', '⏳ Passing...', run)
+      : run();
   }
 
   function openReject(batchId, inputQty) {
@@ -988,6 +994,7 @@ const QualityModule = (() => {
   }
 
   async function sendRecheck() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('qf-rc-batch-id').value;
       const checkBatch = DB.Batches.find(batchId);
@@ -1123,11 +1130,16 @@ const QualityModule = (() => {
 
       document.getElementById('qf-recheck-modal').classList.add('hidden');
       showToast('Batch sent for recheck #' + iterNo + ' to ' + (STAGE_LABELS[toStage]||toStage), 'success');
+      if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
       App.navigate(App.current);
     } catch (err) {
       console.error("QC Final recheck error:", err);
       showToast("Could not send for recheck: " + (err.message || err), "error");
     }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#qf-recheck-modal .modal-footer .btn-amber', '⏳ Sending...', run)
+      : run();
   }
 
   let _filterTimer = null;

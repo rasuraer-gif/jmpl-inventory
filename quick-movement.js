@@ -575,6 +575,7 @@ const QuickMovementModule = (() => {
       // Reset active batch state and keep input focused for continuous scanning!
       _activeBatch = null;
       activeSearch = '';
+      if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
       render();
     } catch (err) {
       console.error("Quick movement error:", err);
@@ -599,4 +600,4 @@ const QuickMovementModule = (() => {
   };
 })();
 
-window.QuickMovementModule = QuickMovementModule;}
+window.QuickMovementModule = QuickMovementModule;

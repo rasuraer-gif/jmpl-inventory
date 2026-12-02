@@ -760,6 +760,7 @@ const WaitingVisualModule = (() => {
   }
 
   async function process() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('wv-process-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -896,6 +897,7 @@ const WaitingVisualModule = (() => {
 
       document.getElementById('wv-process-modal').classList.add('hidden');
       showToast('Sub-batch created and moved to Visual Inspection', 'success');
+      if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
       render();
       return;
     }
@@ -908,11 +910,16 @@ const WaitingVisualModule = (() => {
     await DB.commitBatchAsync(ops);
     document.getElementById('wv-process-modal').classList.add('hidden');
     showToast('Batch moved to Visual Inspection', 'success');
+    if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
     render();
   } catch (err) {
     console.error("Waiting visual process error:", err);
     showToast("Could not process batch: " + (err.message || err), "error");
   }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#wv-process-modal .modal-footer .btn-primary', '⏳ Moving...', run)
+      : run();
 }
 
   function openReject(batchId) {

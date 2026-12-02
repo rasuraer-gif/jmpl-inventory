@@ -1019,6 +1019,60 @@ const App = (() => {
     report_loss:'Stage Loss Analysis & Scrap Valuation Report',
   };
 
+  let dataChangeTimer = null;
+
+  function refreshCurrentModulePreserveFocus() {
+    const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
+    if (activeModal) return;
+    const activeEl = document.activeElement;
+    const activeInput = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
+
+    if (currentModule === 'dashboard') {
+      if (typeof renderDashboard === 'function') renderDashboard();
+      return;
+    }
+    if (currentModule === 'admin') {
+      if (typeof AdminModule !== 'undefined' && typeof AdminModule.refreshBatchTable === 'function') {
+        AdminModule.refreshBatchTable();
+      }
+      return;
+    }
+    if (typeof MODULE_MAP[currentModule] !== 'function') return;
+
+    if (currentModule === 'stock-audit' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.invalidateSessionCache === 'function') {
+      StockAuditModule.invalidateSessionCache();
+    }
+    const savedFocus = activeInput && activeEl.id ? {
+      id: activeEl.id,
+      val: activeEl.value,
+      selStart: activeEl.selectionStart,
+      selEnd: activeEl.selectionEnd
+    } : null;
+    try {
+      MODULE_MAP[currentModule]();
+      if (typeof applyBatchTagsToContainer === 'function') {
+        applyBatchTagsToContainer(document.getElementById('content'));
+      }
+      if (savedFocus) {
+        const restored = document.getElementById(savedFocus.id);
+        if (restored) {
+          restored.focus();
+          if (restored.tagName === 'INPUT' && restored.value !== savedFocus.val) {
+            restored.value = savedFocus.val;
+            restored.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          try {
+            if (typeof savedFocus.selStart === 'number') {
+              restored.setSelectionRange(savedFocus.selStart, savedFocus.selEnd);
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (e) {
+      console.warn('Realtime sync module render warning:', e);
+    }
+  }
+
   function navigate(moduleId, opt = null) {
     const nav = NAV.find(n => n.module === moduleId);
     if (!nav) return;
@@ -1044,28 +1098,52 @@ const App = (() => {
       }
     }
 
-    // Trigger on-demand background fetch for module-specific data (force refresh for tasks, stock-audit, and delivery challans so active updates always show)
-    if (typeof DB !== 'undefined' && typeof DB.ensureModuleLoaded === 'function') {
-      const forceModuleSync = (moduleId === 'task-tracking' || moduleId === 'stock-audit' || moduleId === 'delivery-challan' || moduleId === 'dc-jobwork' || moduleId === 'dc-rm-processing');
+    const isDeptModule = nav.section === 'dept';
+    const justCommittedLocally = (
+      moduleId === prevModule &&
+      typeof DB !== 'undefined' &&
+      typeof DB.getLastLocalCommitAt === 'function' &&
+      (Date.now() - DB.getLastLocalCommitAt()) < 1500
+    );
+    if (justCommittedLocally && dataChangeTimer) {
+      clearTimeout(dataChangeTimer);
+      dataChangeTimer = null;
+    }
+
+    // Trigger on-demand background fetch for module-specific data (skip redundant re-fetch right after local commit)
+    if (!justCommittedLocally && typeof DB !== 'undefined' && typeof DB.ensureModuleLoaded === 'function') {
+      const forceModuleSync = isDeptModule || moduleId === 'task-tracking' || moduleId === 'stock-audit' || moduleId === 'delivery-challan' || moduleId === 'dc-jobwork' || moduleId === 'dc-rm-processing';
       DB.ensureModuleLoaded(moduleId, forceModuleSync).then(() => {
-        if (moduleId === 'stock-audit' && currentModule === 'stock-audit' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.render === 'function') {
+        if (currentModule !== moduleId) return;
+        if (moduleId === 'stock-audit' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.render === 'function') {
           StockAuditModule.render();
-        } else if (moduleId === 'task-tracking' && currentModule === 'task-tracking' && typeof TaskTrackingModule !== 'undefined' && typeof TaskTrackingModule.render === 'function') {
+        } else if (moduleId === 'task-tracking' && typeof TaskTrackingModule !== 'undefined' && typeof TaskTrackingModule.render === 'function') {
           const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
           if (!activeModal) TaskTrackingModule.render();
+        } else if (moduleId === 'raw-material' && typeof RawMaterialModule !== 'undefined' && typeof RawMaterialModule.render === 'function') {
+          const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
+          if (!activeModal) RawMaterialModule.render();
         }
       }).catch(console.warn);
     }
 
-    // Refresh any remote batch/stage changes via lightweight delta sync on navigation
+    // Refresh remote batch/stage changes immediately on Department clicks & operational navigation
     const BATCH_SYNC_MODULES = new Set([
       'dashboard', 'production', 'cryogenic', 'deflashing', 'waiting-trimming',
       'trimming', 'post-curing', 'waiting-visual', 'visual', 'visual-loss-reprocess',
       'gauge', 'quality', 'store', 'quick-movement', 'delivery-challan',
       'dc-jobwork', 'stock', 'stock-audit', 'daily-analysis', 'admin', 'reports'
     ]);
-    if (typeof DB !== 'undefined' && typeof DB.syncBatchesDeltaAsync === 'function' && (BATCH_SYNC_MODULES.has(moduleId) || moduleId.startsWith('report'))) {
-      DB.syncBatchesDeltaAsync(false).catch(() => {});
+    if (!justCommittedLocally && typeof DB !== 'undefined' && typeof DB.syncBatchesDeltaAsync === 'function' && (isDeptModule || BATCH_SYNC_MODULES.has(moduleId) || moduleId.startsWith('report'))) {
+      DB.syncBatchesDeltaAsync(isDeptModule, { moduleId }).then(res => {
+        if (res && res.updated > 0 && currentModule === moduleId) {
+          if (dataChangeTimer) {
+            clearTimeout(dataChangeTimer);
+            dataChangeTimer = null;
+          }
+          refreshCurrentModulePreserveFocus();
+        }
+      }).catch(() => {});
     }
 
     // If navigating to delivery-challan or its branches, expand the DC branch menu
@@ -1169,7 +1247,6 @@ const App = (() => {
     });
 
     // Update active screen when cloud database changes arrive
-    let dataChangeTimer = null;
     DB.onDataChange((table) => {
       if (table === 'master') {
         if (dataChangeTimer) clearTimeout(dataChangeTimer);
@@ -1185,62 +1262,22 @@ const App = (() => {
               renderDashboard();
             }
           }
-        }, 200);
-      } else if (['batches', 'stageRecords', 'lossTracker', 'recheckTracker', 'sales'].includes(table)) {
+        }, 50);
+      } else if (['batches', 'stageRecords', 'lossTracker', 'recheckTracker', 'rejectionTracker', 'productionRecords', 'sales'].includes(table)) {
         if (dataChangeTimer) clearTimeout(dataChangeTimer);
         dataChangeTimer = setTimeout(() => {
-          const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
-          const activeEl = document.activeElement;
-          const activeInput = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
-
-          if (currentModule === 'dashboard') {
-            if (!activeModal && typeof renderDashboard === 'function') {
-              renderDashboard();
-            }
-          } else if (currentModule === 'admin') {
-            if (!activeModal && typeof AdminModule !== 'undefined' && typeof AdminModule.refreshBatchTable === 'function') {
-              AdminModule.refreshBatchTable();
-            }
-          } else if (!activeModal && typeof MODULE_MAP[currentModule] === 'function') {
-            if (currentModule === 'stock-audit' && typeof StockAuditModule !== 'undefined' && typeof StockAuditModule.invalidateSessionCache === 'function') {
-              StockAuditModule.invalidateSessionCache();
-            }
-            // Preserve focused search/filter input state so updates never stall or drop silently
-            const savedFocus = activeInput && activeEl.id ? {
-              id: activeEl.id,
-              val: activeEl.value,
-              selStart: activeEl.selectionStart,
-              selEnd: activeEl.selectionEnd
-            } : null;
-            try {
-              MODULE_MAP[currentModule]();
-              if (typeof applyBatchTagsToContainer === 'function') {
-                applyBatchTagsToContainer(document.getElementById('content'));
-              }
-              if (savedFocus) {
-                const restored = document.getElementById(savedFocus.id);
-                if (restored) {
-                  restored.focus();
-                  if (restored.tagName === 'INPUT' && restored.value !== savedFocus.val) {
-                    restored.value = savedFocus.val;
-                    restored.dispatchEvent(new Event('input', { bubbles: true }));
-                  }
-                  try {
-                    if (typeof savedFocus.selStart === 'number') {
-                      restored.setSelectionRange(savedFocus.selStart, savedFocus.selEnd);
-                    }
-                  } catch (_) {}
-                }
-              }
-            } catch (e) {
-              console.warn('Realtime sync module render warning:', e);
-            }
-          }
-        }, 180);
+          dataChangeTimer = null;
+          refreshCurrentModulePreserveFocus();
+        }, 16);
       } else if (table === 'deliveryChallans' && (currentModule === 'delivery-challan' || currentModule === 'dc-jobwork' || currentModule === 'dc-rm-processing')) {
         const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
         if (!activeModal && typeof DeliveryChallanModule !== 'undefined' && typeof DeliveryChallanModule.render === 'function') {
           DeliveryChallanModule.render(currentModule === 'dc-rm-processing' ? 'rm-processing' : 'jobwork');
+        }
+      } else if ((table === 'rawMaterials' || table === 'grnRecords') && currentModule === 'raw-material') {
+        const activeModal = document.querySelector('.modal-overlay:not(.hidden), .modal:not(.hidden)');
+        if (!activeModal && typeof RawMaterialModule !== 'undefined' && typeof RawMaterialModule.render === 'function') {
+          RawMaterialModule.render();
         }
       } else if (table === 'rawMaterials' && currentModule === 'rm-master') {
         if (typeof RmMasterModule !== 'undefined' && typeof RmMasterModule.render === 'function') {
@@ -1294,11 +1331,19 @@ const App = (() => {
     const hash = location.hash.replace('#', '');
     navigate(hash && MODULE_MAP[hash] ? hash : 'dashboard');
 
-    // Connect to cloud in background without blocking UI render
+    // Connect to cloud in background without blocking UI render, and immediately pull deltas on login/init
     if (typeof DB !== 'undefined' && typeof DB.init === 'function') {
       DB.init().then(() => {
         if (currentModule && typeof DB.ensureModuleLoaded === 'function') {
-          DB.ensureModuleLoaded(currentModule).catch(() => {});
+          const nav = NAV.find(n => n.module === currentModule);
+          DB.ensureModuleLoaded(currentModule, !!(nav && nav.section === 'dept')).catch(() => {});
+        }
+        if (typeof DB.syncBatchesDeltaAsync === 'function') {
+          DB.syncBatchesDeltaAsync(true, { moduleId: currentModule }).then(res => {
+            if (res && res.updated > 0) {
+              refreshCurrentModulePreserveFocus();
+            }
+          }).catch(() => {});
         }
       }).catch(e => console.error("Database initialization failed:", e));
     }
@@ -2885,7 +2930,34 @@ const App = (() => {
     }
   }
 
-  return { navigate, init, toggleReportsMenu, toggleDcMenu, toggleReportGroup, REPORT_GROUPS, openChangePasswordModal, changePassword, runQuickScan, showBatchGenealogy, openBatchDetailsModal: showBatchGenealogy, formatBatchCell, applyBatchTagsToContainer, getStageAgingChip, get current() { return currentModule; }, changeDashboardMonth: (val) => { dashboardMonth = val; renderDashboard(); }, toggleAllStageChecks, bulkPrintStageSelected, onGlobalSearchFocus, onGlobalSearchInput, selectBatchFromSearch, closeGlobalSearch, debounce };
+  function clearPendingRefresh() {
+    if (dataChangeTimer) {
+      clearTimeout(dataChangeTimer);
+      dataChangeTimer = null;
+    }
+  }
+
+  async function withButtonLoading(btnOrSelector, loadingText, asyncFn) {
+    const btn = typeof btnOrSelector === 'string'
+      ? document.querySelector(btnOrSelector)
+      : btnOrSelector;
+    if (btn && btn.disabled) return;
+    const origHtml = btn ? btn.innerHTML : null;
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = loadingText || '⏳ Saving...';
+    }
+    try {
+      return await asyncFn();
+    } finally {
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        if (origHtml !== null) btn.innerHTML = origHtml;
+      }
+    }
+  }
+
+  return { navigate, init, toggleReportsMenu, toggleDcMenu, toggleReportGroup, REPORT_GROUPS, openChangePasswordModal, changePassword, runQuickScan, showBatchGenealogy, openBatchDetailsModal: showBatchGenealogy, formatBatchCell, applyBatchTagsToContainer, getStageAgingChip, clearPendingRefresh, withButtonLoading, get current() { return currentModule; }, changeDashboardMonth: (val) => { dashboardMonth = val; renderDashboard(); }, toggleAllStageChecks, bulkPrintStageSelected, onGlobalSearchFocus, onGlobalSearchInput, selectBatchFromSearch, closeGlobalSearch, debounce };
 })();
 window.App = App;
 window.getStageAgingChip = App.getStageAgingChip;

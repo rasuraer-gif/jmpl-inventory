@@ -379,6 +379,7 @@ const PostCuringModule = (() => {
   }
 
   async function process() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('pc-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -526,11 +527,16 @@ const PostCuringModule = (() => {
     await DB.commitBatchAsync(ops);
     document.getElementById('pc-process-modal').classList.add('hidden');
     showToast('Batch moved to Waiting for Visual inspection', 'success');
+    if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
     App.navigate(App.current);
   } catch (err) {
     console.error("Post curing process error:", err);
     showToast("Could not process batch: " + (err.message || err), "error");
   }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#pc-process-modal .modal-footer .btn-primary', '⏳ Moving...', run)
+      : run();
 }
 
   function openReject(batchId) {

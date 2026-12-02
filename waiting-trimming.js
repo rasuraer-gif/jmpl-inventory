@@ -342,6 +342,7 @@ const WaitingTrimmingModule = (() => {
   }
 
   async function process() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('wt-process-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -396,12 +397,17 @@ const WaitingTrimmingModule = (() => {
 
     document.getElementById('wt-process-modal').classList.add('hidden');
     showToast('Batch moved to Trimming stage successfully', 'success');
+    if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
     App.navigate(App.current);
   } catch (err) {
     console.error("Waiting trimming process error:", err);
     showToast("Could not process batch: " + (err.message || err), "error");
   }
-}
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#wt-process-modal .modal-footer .btn-primary', '⏳ Dispatching...', run)
+      : run();
+  }
 
   function changePage(page) {
     currentPage = page;

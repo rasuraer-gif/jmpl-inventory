@@ -710,6 +710,7 @@ const ProductionModule = (() => {
   }
 
   async function moveBatch() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('move-batch-id').value;
       const checkBatch = DB.Batches.find(batchId);
@@ -862,11 +863,16 @@ const ProductionModule = (() => {
       await DB.commitBatchAsync(moveOps);
       document.getElementById('prod-move-modal').classList.add('hidden');
       showToast('Batch moved to ' + destination, 'success');
+      if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
       App.navigate(App.current);
     } catch (err) {
       console.error("Move batch error:", err);
       showToast("Could not move batch: " + (err.message || err), "error");
     }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#prod-move-modal .modal-footer .btn-primary', '⏳ Moving...', run)
+      : run();
   }
 
   function openReject(batchId) {

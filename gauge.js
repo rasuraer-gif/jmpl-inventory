@@ -335,6 +335,7 @@ const GaugeModule = (() => {
     }
   }
   async function process() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('gauge-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -482,11 +483,16 @@ const GaugeModule = (() => {
     await DB.commitBatchAsync(ops);
     document.getElementById('gauge-process-modal').classList.add('hidden');
     showToast('Batch moved to Quality Final', 'success');
+    if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
     App.navigate(App.current);
   } catch (err) {
     console.error("Gauge process error:", err);
     showToast("Could not process batch: " + (err.message || err), "error");
   }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#gauge-process-modal .modal-footer .btn-primary', '⏳ Moving...', run)
+      : run();
 }
   function openReject(batchId) {
     const b = DB.Batches.find(batchId)||{};

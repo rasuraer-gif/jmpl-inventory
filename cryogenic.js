@@ -393,6 +393,7 @@ const CryogenicModule = (() => {
     }
   }
   async function process() {
+    const run = async () => {
     try {
       const batchId = document.getElementById('cryo-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
@@ -552,11 +553,16 @@ const CryogenicModule = (() => {
     await DB.commitBatchAsync(ops);
     document.getElementById('cryo-process-modal').classList.add('hidden');
     showToast('Batch moved to ' + (STAGE_LABELS[destination] || destination), 'success');
+    if (typeof App !== 'undefined' && App.clearPendingRefresh) App.clearPendingRefresh();
     App.navigate(App.current);
   } catch (err) {
     console.error("Cryogenic process error:", err);
     showToast("Could not process batch: " + (err.message || err), "error");
   }
+    };
+    return (typeof App !== 'undefined' && App.withButtonLoading)
+      ? App.withButtonLoading('#cryo-process-modal .modal-footer .btn-primary', '⏳ Moving...', run)
+      : run();
 }
   function openReject(batchId) {
     const b = DB.Batches.find(batchId)||{};
