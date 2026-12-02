@@ -1286,6 +1286,60 @@ const ReportsModule = (() => {
     return { html, headers, dataRows };
   }
 
+  function resolveStageRecordVendorId(r, stageOverride, dcBatchDeptMap = null) {
+    if (!r) return '';
+    if (r.vendorId) return r.vendorId;
+    const targetStage = stageOverride || r.stage;
+    if (!targetStage || !r.batchId) return '';
+
+    const rTime = r.createdAt || r.date || '';
+    const batchRecs = (typeof DB !== 'undefined' && DB.StageRecords && typeof DB.StageRecords.byBatch === 'function')
+      ? [...DB.StageRecords.byBatch(r.batchId)]
+      : (typeof DB !== 'undefined' && DB.StageRecords ? DB.StageRecords.all().filter(sr => sr && sr.batchId === r.batchId) : []);
+
+    if (batchRecs.length > 0) {
+      batchRecs.sort((a, b) => ((a.createdAt || a.date || '').localeCompare(b.createdAt || b.date || '')) || (a.id || '').localeCompare(b.id || ''));
+      let matchedVendorId = '';
+      for (let i = 0; i < batchRecs.length; i++) {
+        const sr = batchRecs[i];
+        if (!sr || sr.id === r.id) continue;
+        const srTime = sr.createdAt || sr.date || '';
+        if (rTime && srTime && srTime.localeCompare(rTime) > 0) break;
+        if (sr.movedTo === targetStage && sr.vendorId) {
+          matchedVendorId = sr.vendorId;
+        }
+      }
+      if (matchedVendorId) return matchedVendorId;
+    }
+
+    if (dcBatchDeptMap) {
+      const dcVendorId = dcBatchDeptMap.get(`${r.batchId}|${targetStage}`);
+      if (dcVendorId) return dcVendorId;
+    }
+
+    const batch = (typeof DB !== 'undefined' && DB.Batches) ? DB.Batches.find(r.batchId) : null;
+    if (batch && batch.currentStage === targetStage && batch.vendorId) {
+      return batch.vendorId;
+    }
+    return '';
+  }
+
+  function buildDcBatchDeptVendorMap() {
+    const map = new Map();
+    if (typeof DB === 'undefined' || !DB.DeliveryChallans) return map;
+    const dcs = DB.DeliveryChallans.all();
+    for (let i = 0; i < dcs.length; i++) {
+      const dc = dcs[i];
+      if (!dc || !dc.vendorId || !dc.department || !Array.isArray(dc.batches)) continue;
+      for (let j = 0; j < dc.batches.length; j++) {
+        const item = dc.batches[j];
+        const bid = item && (item.batchId || item.id);
+        if (bid) map.set(`${bid}|${dc.department}`, dc.vendorId);
+      }
+    }
+    return map;
+  }
+
   // ── Generic Stage Loss Report ──────────────────────────────
   function renderStageLoss(stage, filters, extraCols=[]) {
     const { from, to, jmref, vendorId, rejectionRate, prodType } = filters;
@@ -1293,6 +1347,7 @@ const ReportsModule = (() => {
     if (stage === 'visual') {
       records = records.filter(r => r.inspectorName);
     }
+    const dcBatchDeptMap = extraCols.includes('Vendor') || vendorId ? buildDcBatchDeptVendorMap() : null;
     
     if (prodType) {
       records = records.filter(r => {
@@ -1305,7 +1360,7 @@ const ReportsModule = (() => {
     }
 
     if (vendorId) {
-      records = records.filter(r => r.vendorId === vendorId);
+      records = records.filter(r => resolveStageRecordVendorId(r, stage, dcBatchDeptMap) === vendorId);
     }
     
     if (jmref) {
@@ -1407,8 +1462,9 @@ const ReportsModule = (() => {
         if (col === 'Reprocess Qty') return r.reprocessQty || 0;
         if (col === 'Recheck #') return r.iterationNo || '-';
         if (col === 'Vendor') {
-          if (r.vendorId) {
-            const v = DB.Vendors.find(r.vendorId);
+          const effVendorId = resolveStageRecordVendorId(r, stage, dcBatchDeptMap);
+          if (effVendorId) {
+            const v = DB.Vendors.find(effVendorId);
             return v ? v.name : '—';
           }
           return 'In House';
@@ -1472,8 +1528,9 @@ const ReportsModule = (() => {
         if (col === 'Reprocess Qty') return `<td class="${(r.reprocessQty || 0) > 0 ? 'text-warning font-semibold' : 'text-muted'}">${formatNum(r.reprocessQty || 0)}</td>`;
         if (col === 'Recheck #') return `<td>${r.iterationNo || '-'}</td>`;
         if (col === 'Vendor') {
-          if (r.vendorId) {
-            const v = DB.Vendors.find(r.vendorId);
+          const effVendorId = resolveStageRecordVendorId(r, stage, dcBatchDeptMap);
+          if (effVendorId) {
+            const v = DB.Vendors.find(effVendorId);
             return `<td>${v ? v.name : '—'}</td>`;
           }
           return `<td>In House</td>`;
@@ -3115,10 +3172,12 @@ const ReportsModule = (() => {
       };
     });
 
+    const dcBatchDeptMap = buildDcBatchDeptVendorMap();
+
     // 2. Process Vendor Metrics (Deflashing & Trimming)
     const vendorData = vendors.map(vendor => {
-      // Find stage records processed by this vendor
-      let vStageRecs = stageRecs.filter(r => r.vendorId === vendor.id && (r.stage === 'deflashing' || r.stage === 'trimming'));
+      // Find stage records processed by this vendor (including Quick Movement records where incoming stageRecord/DC holds the vendorId)
+      let vStageRecs = stageRecs.filter(r => (r.stage === 'deflashing' || r.stage === 'trimming') && resolveStageRecordVendorId(r, r.stage, dcBatchDeptMap) === vendor.id);
       
       // Filter by date range if specified (based on r.date or r.createdAt)
       vStageRecs = filterByDateRange(vStageRecs, 'date', from, to);

@@ -1705,6 +1705,21 @@ window.QuickMovementHandler = (() => {
       updateFields.remainingQty = outputQty;
     }
 
+    const isVendorSourceStage = ['deflashing', 'waiting-trimming', 'trimming'].includes(fromStage);
+    let stageVendorId = isVendorSourceStage ? (batch.vendorId || '') : (vendorId || '');
+    if (isVendorSourceStage && !stageVendorId && typeof DB !== 'undefined' && DB.StageRecords && DB.StageRecords.byBatch) {
+      const prevRecs = DB.StageRecords.byBatch(batchId);
+      for (let i = prevRecs.length - 1; i >= 0; i--) {
+        if (prevRecs[i] && prevRecs[i].movedTo === fromStage && prevRecs[i].vendorId) {
+          stageVendorId = prevRecs[i].vendorId;
+          break;
+        }
+      }
+    }
+    if (isVendorSourceStage && !stageVendorId && vendorId) {
+      stageVendorId = vendorId;
+    }
+
     const stageNote = comments ? `${comments} (⚡ Quick Movement)` : `⚡ Quick Movement from ${STAGE_LABELS[fromStage] || fromStage} ➔ ${STAGE_LABELS[nextStageKey] || nextStageKey}`;
     const qmOps = [
       { type: 'update', table: 'batches', id: batchId, changes: updateFields },
@@ -1723,7 +1738,7 @@ window.QuickMovementHandler = (() => {
           outputQty: outputQty,
           lossQty: lossQty,
           lossPercent: lossPct,
-          vendorId: vendorId || '',
+          vendorId: stageVendorId || '',
           inspectorName: fromStage === 'visual' ? currentUserName : undefined,
           recordedBy: currentUserId,
           recordedByName: currentUserName,

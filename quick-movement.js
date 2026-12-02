@@ -484,7 +484,7 @@ const QuickMovementModule = (() => {
           inputQty: _inputQty,
           outputQty: outVal,
           lossQty: lossQty,
-          vendorId: vendorId || b.vendorId || '',
+          vendorId: ['deflashing', 'waiting-trimming', 'trimming'].includes(b.currentStage) ? (b.vendorId || vendorId || '') : (vendorId || b.vendorId || ''),
           inspectorName: b.currentStage === 'visual' ? currentUserName : undefined,
           movedTo: _nextStage,
           movedFrom: b.currentStage,
