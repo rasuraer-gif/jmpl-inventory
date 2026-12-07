@@ -65,7 +65,7 @@ const TrimmingModule = (() => {
         currentPage = 1;
         document.querySelectorAll('#trim-tabs .tab-btn').forEach(b=>b.classList.remove('active'));
         btn.classList.add('active');
-        document.getElementById('trim-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(batches) : historyTab();
+        document.getElementById('trim-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(DB.Batches.byStage('trimming', pendingSearch)) : historyTab();
       });
     });
   }
@@ -87,7 +87,7 @@ const TrimmingModule = (() => {
     vendorFilter = val;
     const activeTabBtn = document.querySelector('#trim-tabs .tab-btn.active');
     const tabName = activeTabBtn ? activeTabBtn.dataset.tab : 'pending';
-    const batches = DB.Batches.byStage('trimming');
+    const batches = DB.Batches.byStage('trimming', pendingSearch);
     document.getElementById('trim-content').innerHTML = tabName === 'pending' ? pendingTab(batches) : historyTab();
   }
 
@@ -536,7 +536,7 @@ const TrimmingModule = (() => {
     try {
       const batchId = document.getElementById('trim-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
-    if (!checkBatch || checkBatch.currentStage !== 'trimming' || checkBatch.status !== 'active') {
+    if (!checkBatch || checkBatch.currentStage !== 'trimming' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
       showToast('Error: This batch is no longer in the Trimming stage or is inactive.', 'error');
       document.getElementById('trim-process-modal').classList.add('hidden');
       render();
@@ -601,7 +601,7 @@ const TrimmingModule = (() => {
           table: 'batches',
           id: _activeBatch.id,
           expectedStage: 'trimming',
-          expectedStatus: 'active',
+          expectedStatus: ['active', 'missing'],
           changes: {
             initialQty: remainingQty,
             status: remainingQty === 0 ? 'completed' : 'active',
@@ -689,7 +689,7 @@ const TrimmingModule = (() => {
 
     const ops = [
       { type: 'insert', table: 'stageRecords', record: { batchId, stage:'trimming', inputQty:_trimInputQty, outputQty, lossQty, vendorId: effectiveVendorId, movedTo:destination, movedFrom:'trimming', date:dateStr, recordedBy:session?.userId, notes:notes, iterationNo: batch?.recheckIteration||null } },
-      { type: 'update', table: 'batches', id: batchId, expectedStage: 'trimming', expectedStatus: 'active', changes: { currentStage:destination, initialQty: outputQty, currentQty: outputQty, remainingQty: outputQty, vendorId: effectiveVendorId } }
+      { type: 'update', table: 'batches', id: batchId, expectedStage: 'trimming', expectedStatus: ['active', 'missing'], changes: { currentStage:destination, initialQty: outputQty, currentQty: outputQty, remainingQty: outputQty, vendorId: effectiveVendorId } }
     ];
     if (lossQty > 0) ops.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'trimming', lossQty, date:dateStr, jmrefNo:batch?.jmrefNo, partNo:batch?.partNo, iterationNo:batch?.recheckIteration||null } });
     await DB.commitBatchAsync(ops);
@@ -721,7 +721,7 @@ const TrimmingModule = (() => {
       const batch = DB.Batches.find(batchId) || {};
       await DB.commitBatchAsync([
         { type: 'insert', table: 'rejectionTracker', record: { batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'trimming', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session?.userId } },
-        { type: 'update', table: 'batches', id: batchId, expectedStage: 'trimming', expectedStatus: 'active', changes: { status:'rejected' } }
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'trimming', expectedStatus: ['active', 'missing'], changes: { status:'rejected' } }
       ]);
       document.getElementById('trim-reject-modal').classList.add('hidden');
       showToast('Batch rejected', 'success');
@@ -732,14 +732,21 @@ const TrimmingModule = (() => {
     }
   }
   let _filterTimer = null;
-  function filterPending(val) {
+  function filterPending(val, isRemoteUpdate = false) {
     currentPage = 1;
     pendingSearch = val;
     if (_filterTimer) clearTimeout(_filterTimer);
     _filterTimer = setTimeout(() => {
+      if (!isRemoteUpdate && val && window.triggerBackgroundSearch) {
+        window.triggerBackgroundSearch(val, () => {
+          const inp = document.getElementById('trim-pending-search');
+          if (inp && inp.value === val) filterPending(val, true);
+        });
+      }
       const content = document.getElementById('trim-content');
       if (content) {
-        const batches = DB.Batches.byStage('trimming');
+        document.querySelectorAll('#trim-tabs .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'pending'));
+        const batches = DB.Batches.byStage('trimming', pendingSearch);
         content.innerHTML = pendingTab(batches);
         const inp = document.getElementById('trim-pending-search');
         if (inp) {
@@ -748,14 +755,14 @@ const TrimmingModule = (() => {
           try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch(e) {}
         }
       }
-    }, 120);
+    }, isRemoteUpdate ? 0 : 120);
   }
 
   function changePage(page) {
     currentPage = page;
     const activeTab = document.querySelector('#trim-tabs .tab-btn.active');
     const tabType = activeTab ? activeTab.dataset.tab : 'pending';
-    const batches = DB.Batches.byStage('trimming');
+    const batches = DB.Batches.byStage('trimming', pendingSearch);
     document.getElementById('trim-content').innerHTML = tabType === 'pending' ? pendingTab(batches) : historyTab();
   }
 

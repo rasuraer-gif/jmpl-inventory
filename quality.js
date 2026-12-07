@@ -117,7 +117,8 @@ const QualityModule = (() => {
         btn.classList.add('active');
         activeTab = btn.dataset.tab;
         if (activeTab === 'pending') {
-          document.getElementById('qf-content').innerHTML = pendingTab(batches);
+          const curBatches = DB.Batches.byStage('quality', pendingSearch).filter(b => !isStkAdjBatch(b) && !isMovedToStore(b));
+          document.getElementById('qf-content').innerHTML = pendingTab(curBatches);
         } else if (activeTab === 'completed') {
           document.getElementById('qf-content').innerHTML = completedBatchesTab();
         } else if (activeTab === 'recheck') {
@@ -777,7 +778,7 @@ const QualityModule = (() => {
     try {
       const batchId = document.getElementById('qf-pass-batch-id').value;
       const checkBatch = DB.Batches.find(batchId);
-      if (!checkBatch || checkBatch.currentStage !== 'quality' || checkBatch.status !== 'active') {
+      if (!checkBatch || checkBatch.currentStage !== 'quality' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
         showToast('Error: This batch is no longer in the QC Final stage or is inactive.', 'error');
         document.getElementById('qf-pass-modal').classList.add('hidden');
         render();
@@ -873,7 +874,7 @@ const QualityModule = (() => {
           table: 'batches',
           id: batchId,
           expectedStage: 'quality',
-          expectedStatus: 'active',
+          expectedStatus: ['active', 'missing'],
           changes: {
             status: 'completed',
             currentStage: 'store',
@@ -928,7 +929,7 @@ const QualityModule = (() => {
     try {
       const batchId = document.getElementById('qf-reject-batch-id').value;
       const checkBatch = DB.Batches.find(batchId);
-      if (!checkBatch || checkBatch.currentStage !== 'quality' || checkBatch.status !== 'active') {
+      if (!checkBatch || checkBatch.currentStage !== 'quality' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
         showToast('Error: This batch is no longer in the QC Final stage or is inactive.', 'error');
         document.getElementById('qf-reject-modal').classList.add('hidden');
         render();
@@ -940,7 +941,7 @@ const QualityModule = (() => {
       const batch = DB.Batches.find(batchId) || {};
       await DB.commitBatchAsync([
         { type: 'insert', table: 'rejectionTracker', record: { batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'quality', qty:inputQty, date:new Date().toISOString(), reason, rejectedBy:session&&session.userId } },
-        { type: 'update', table: 'batches', id: batchId, expectedStage: 'quality', expectedStatus: 'active', changes: { status:'rejected' } }
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'quality', expectedStatus: ['active', 'missing'], changes: { status:'rejected' } }
       ]);
       document.getElementById('qf-reject-modal').classList.add('hidden');
       showToast('Batch rejected and recorded', 'success');
@@ -998,7 +999,7 @@ const QualityModule = (() => {
     try {
       const batchId = document.getElementById('qf-rc-batch-id').value;
       const checkBatch = DB.Batches.find(batchId);
-      if (!checkBatch || checkBatch.currentStage !== 'quality' || checkBatch.status !== 'active') {
+      if (!checkBatch || checkBatch.currentStage !== 'quality' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
         showToast('Error: This batch is no longer in the QC Final stage or is inactive.', 'error');
         document.getElementById('qf-recheck-modal').classList.add('hidden');
         render();
@@ -1100,7 +1101,7 @@ const QualityModule = (() => {
           table: 'batches',
           id: batchId,
           expectedStage: 'quality',
-          expectedStatus: 'active',
+          expectedStatus: ['active', 'missing'],
           changes: {
             currentStage: toStage,
             recheckCount: (batch && batch.recheckCount || 0) + 1,
@@ -1156,7 +1157,9 @@ const QualityModule = (() => {
       }
       const content = document.getElementById('qf-content');
       if (content) {
-        const batches = DB.Batches.byStage('quality');
+        activeTab = 'pending';
+        document.querySelectorAll('#qf-tabs .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'pending'));
+        const batches = DB.Batches.byStage('quality', pendingSearch).filter(b => !isStkAdjBatch(b) && !isMovedToStore(b));
         content.innerHTML = pendingTab(batches);
         const inp = document.getElementById('qf-pending-search');
         if (inp) {
@@ -1170,7 +1173,7 @@ const QualityModule = (() => {
 
   function changePage(page) {
     currentPage = page;
-    const batches = DB.Batches.byStage('quality');
+    const batches = DB.Batches.byStage('quality', pendingSearch).filter(b => !isStkAdjBatch(b) && !isMovedToStore(b));
     if (activeTab === 'pending') {
       document.getElementById('qf-content').innerHTML = pendingTab(batches);
     } else if (activeTab === 'completed') {

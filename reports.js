@@ -3765,6 +3765,18 @@ const ReportsModule = (() => {
         </select>
       </div>`;
 
+    const auditBatchStatusFilter = `
+      <div class="form-group mb-0">
+        <label class="form-label">Live Batch Status</label>
+        <select class="form-control" id="rpt-audit-batch-status">
+          <option value="">All Live Statuses</option>
+          <option value="active">✓ Active Only</option>
+          <option value="missing">⚠️ Missing Only</option>
+          <option value="completed">🏪 Completed (Store)</option>
+          <option value="rejected">🚫 Rejected</option>
+        </select>
+      </div>`;
+
     const batchLossStatusFilter = `
       <div class="form-group mb-0">
         <label class="form-label">Batch Status</label>
@@ -3875,7 +3887,7 @@ const ReportsModule = (() => {
       'daily-summary': dateRange,
       'analytics': dateRange,
       'stock-audit': [auditSessionTitleFilter, dateRange, jmrefFilter].join(''),
-      'audit-missing-batches': [auditSessionTitleFilter, pendingStageFilter, auditMissingStatusFilter, jmrefFilter].join(''),
+      'audit-missing-batches': [auditSessionTitleFilter, pendingStageFilter, auditMissingStatusFilter, auditBatchStatusFilter, jmrefFilter].join(''),
       'cryo-deflash-trim': [jmrefFilter, '<div class="form-group mb-0"><label class="form-label">Flow / Status</label><select class="form-control" id="rpt-cft-wip"><option value="">All 3-Stage JMREFs</option><option value="wip">Has Active WIP on Floor</option><option value="completed">Completed Batches Only</option></select></div>', dateRange].join(''),
       'process-leakage': [jmrefFilter, plDeviationFilter, plMouldFilter, plReprocessFilter, plScopeBadge, dateRange].join(''),
       'rm-inventory': [rmSearchFilter, rmCategoryFilter, rmStockStatusFilter].join(''),
@@ -4513,7 +4525,7 @@ const ReportsModule = (() => {
 
   // ── Missing Batches Cross-Session Audit Report ────────────
   function renderAuditMissingCrossSessionReport(filters) {
-    const { auditSessionId, pendingStage, auditStatus, jmref } = filters || {};
+    const { auditSessionId, pendingStage, auditStatus, auditBatchStatus, jmref } = filters || {};
 
     const allSessions = DB.AuditSessions ? DB.AuditSessions.all().sort((a, b) => {
       if (a.status === 'in_progress' && b.status !== 'in_progress') return -1;
@@ -4535,13 +4547,8 @@ const ReportsModule = (() => {
       primarySession = sessionMap[auditSessionId] || allSessions[0];
     }
 
-    // Pre-fetch all audit records across all sessions if available
-    if (typeof DB !== 'undefined' && DB.AuditRecords && typeof DB.AuditRecords.fetchAll === 'function') {
-      DB.AuditRecords.fetchAll().catch(e => console.warn('Audit fetch error:', e));
-    }
-
     const allAuditRecords = DB.AuditRecords ? DB.AuditRecords.all() : [];
-    const allBatches = DB.Batches.all().filter(b => !b.isArchived);
+    const allBatches = DB.Batches.all();
 
     // Pre-index all audit records
     const allRecordsByBatchId = new Map();
@@ -4642,8 +4649,16 @@ const ReportsModule = (() => {
 
     function getSessionMissingItems(sess) {
       if (!sess) return [];
-      const snapMissing = sess.status === 'completed' ? decodeSessMissingSnapshot(sess) : [];
-      if (snapMissing.length > 0) return snapMissing;
+      if (sess.status === 'completed') {
+        const hasRecordedSnapshot =
+          typeof sess.snapshotMissingCompact === 'string' ||
+          typeof sess.snapshotMissingIdsCompact === 'string' ||
+          Array.isArray(sess.snapshotMissingList) ||
+          (sess.metrics && sess.metrics.missingBatches != null);
+        if (hasRecordedSnapshot) {
+          return decodeSessMissingSnapshot(sess);
+        }
+      }
 
       const sessRecords = DB.AuditRecords ? DB.AuditRecords.bySession(sess.id) : [];
       const verifiedIds = new Set(sessRecords.map(r => r.batchId).filter(Boolean));
@@ -4683,6 +4698,15 @@ const ReportsModule = (() => {
       return expected.filter(b => !verifiedIds.has(b.id) && !verifiedNos.has((b.batchNo || '').trim().toLowerCase()));
     }
 
+    function resolveLiveBatchStatus(liveB, fallbackB) {
+      const raw = (liveB && liveB.status) || (fallbackB && fallbackB.status) || 'active';
+      const stg = (liveB && liveB.currentStage) || (fallbackB && fallbackB.currentStage) || 'store';
+      if (raw === 'missing') return 'missing';
+      if (raw === 'rejected') return 'rejected';
+      if (raw === 'completed' || stg === 'store') return 'completed';
+      return 'active';
+    }
+
     let missingList = [];
     if (isAllSessions) {
       const missingBatchMap = new Map();
@@ -4707,10 +4731,16 @@ const ReportsModule = (() => {
       missingList = getSessionMissingItems(primarySession).map(b => ({ ...b, missingInSessions: [primarySession.title || primarySession.id] }));
     }
 
-    // Cross-validate missing batches
+    // Cross-validate missing batches and resolve live DB batch status
     let enrichedItems = missingList.map(b => {
       const bId = b.id;
       const cleanNo = String(b.batchNo || '').trim().toLowerCase();
+      const liveB = (typeof DB !== 'undefined' && DB.Batches)
+        ? (DB.Batches.find(bId) || (b.batchNo ? DB.Batches.find(b.batchNo) : null) || b)
+        : b;
+      const liveStatus = resolveLiveBatchStatus(liveB, b);
+      const liveStage = liveB.currentStage || b.currentStage || 'store';
+
       const matchesById = (allRecordsByBatchId.get(bId) || []).filter(r => isAllSessions ? true : r.sessionId !== primarySession.id);
       const matchesByNo = (allRecordsByBatchNo.get(cleanNo) || []).filter(r => isAllSessions ? true : r.sessionId !== primarySession.id);
 
@@ -4728,7 +4758,7 @@ const ReportsModule = (() => {
       const isActualMissing = !isValidatedElsewhere;
       const latestRec = isValidatedElsewhere ? otherMatches[0] : null;
       const latestSess = latestRec ? (sessionMap[latestRec.sessionId] || { title: latestRec.sessionId }) : null;
-      const hasStageMismatch = Boolean(latestRec && latestRec.scannedStage && b.currentStage && latestRec.scannedStage !== b.currentStage);
+      const hasStageMismatch = Boolean(latestRec && latestRec.scannedStage && liveStage && latestRec.scannedStage !== liveStage);
 
       const expQty = calculateBatchQty(b);
       const part = masterMap[b.jmrefNo] || {};
@@ -4737,6 +4767,9 @@ const ReportsModule = (() => {
 
       return {
         batch: b,
+        liveBatch: liveB,
+        liveStatus,
+        liveStage,
         missingInSessions: b.missingInSessions || (primarySession ? [primarySession.title || primarySession.id] : []),
         expQty,
         unitPrice,
@@ -4750,7 +4783,35 @@ const ReportsModule = (() => {
       };
     });
 
-    // Compute Stage Breakdown across ALL stages before applying filters
+    // Apply Filter Criteria before aggregating cards/stage table so all counts reconcile 100%
+    if (pendingStage) {
+      enrichedItems = enrichedItems.filter(i => i.liveStage === pendingStage);
+    }
+
+    if (auditStatus) {
+      if (auditStatus === 'actual_missing') {
+        enrichedItems = enrichedItems.filter(i => i.isActualMissing);
+      } else if (auditStatus === 'validated_other') {
+        enrichedItems = enrichedItems.filter(i => i.isValidatedElsewhere);
+      } else if (auditStatus === 'stage_mismatch') {
+        enrichedItems = enrichedItems.filter(i => i.hasStageMismatch);
+      }
+    }
+
+    if (auditBatchStatus) {
+      enrichedItems = enrichedItems.filter(i => i.liveStatus === auditBatchStatus);
+    }
+
+    if (jmref) {
+      const q = jmref.toLowerCase();
+      enrichedItems = enrichedItems.filter(i => 
+        (i.batch.batchNo || '').toLowerCase().includes(q) ||
+        (i.batch.jmrefNo || '').toLowerCase().includes(q) ||
+        (i.batch.partNo || '').toLowerCase().includes(q)
+      );
+    }
+
+    // Compute Stage Breakdown on the active filtered dataset so table + stage rows + KPI cards match identically
     const STAGES_CONFIG = [
       { key: 'store', label: 'Finished Goods Store', icon: '🏪' },
       { key: 'waiting-visual', label: 'Waiting for Visual', icon: '⏳' },
@@ -4771,6 +4832,10 @@ const ReportsModule = (() => {
         ...st,
         missingInSession: 0,
         missingQtyInSession: 0,
+        liveActive: 0,
+        liveMissing: 0,
+        liveCompleted: 0,
+        liveRejected: 0,
         validatedOther: 0,
         actualMissing: 0,
         actualMissingQty: 0,
@@ -4779,7 +4844,7 @@ const ReportsModule = (() => {
     });
 
     enrichedItems.forEach(item => {
-      const stKey = item.batch.currentStage || 'store';
+      const stKey = item.liveStage || 'store';
       if (!stageBreakdown[stKey]) {
         stageBreakdown[stKey] = {
           key: stKey,
@@ -4787,6 +4852,10 @@ const ReportsModule = (() => {
           icon: '📦',
           missingInSession: 0,
           missingQtyInSession: 0,
+          liveActive: 0,
+          liveMissing: 0,
+          liveCompleted: 0,
+          liveRejected: 0,
           validatedOther: 0,
           actualMissing: 0,
           actualMissingQty: 0,
@@ -4796,6 +4865,11 @@ const ReportsModule = (() => {
       const sb = stageBreakdown[stKey];
       sb.missingInSession++;
       sb.missingQtyInSession += item.expQty;
+      if (item.liveStatus === 'missing') sb.liveMissing++;
+      else if (item.liveStatus === 'completed') sb.liveCompleted++;
+      else if (item.liveStatus === 'rejected') sb.liveRejected++;
+      else sb.liveActive++;
+
       if (item.isValidatedElsewhere) {
         sb.validatedOther++;
       } else {
@@ -4805,36 +4879,17 @@ const ReportsModule = (() => {
       }
     });
 
-    // Summary totals across entire session missing pool
+    // Exact summary totals matching the detailed table
     const totalMissingInSession = enrichedItems.length;
+    const totalLiveActive = enrichedItems.filter(i => i.liveStatus === 'active').length;
+    const totalLiveMissing = enrichedItems.filter(i => i.liveStatus === 'missing').length;
+    const totalLiveCompleted = enrichedItems.filter(i => i.liveStatus === 'completed').length;
+    const totalLiveRejected = enrichedItems.filter(i => i.liveStatus === 'rejected').length;
+    const totalMissingQtyInSession = enrichedItems.reduce((s, i) => s + i.expQty, 0);
     const totalValidatedElsewhere = enrichedItems.filter(i => i.isValidatedElsewhere).length;
     const totalActualMissing = enrichedItems.filter(i => i.isActualMissing).length;
     const totalActualMissingQty = enrichedItems.filter(i => i.isActualMissing).reduce((s, i) => s + i.expQty, 0);
     const totalActualMissingVal = enrichedItems.filter(i => i.isActualMissing).reduce((s, i) => s + i.deficitValue, 0);
-
-    // Apply Filter Criteria to displayed batches
-    if (pendingStage) {
-      enrichedItems = enrichedItems.filter(i => (i.batch.currentStage || 'store') === pendingStage);
-    }
-
-    if (auditStatus) {
-      if (auditStatus === 'actual_missing') {
-        enrichedItems = enrichedItems.filter(i => i.isActualMissing);
-      } else if (auditStatus === 'validated_other') {
-        enrichedItems = enrichedItems.filter(i => i.isValidatedElsewhere);
-      } else if (auditStatus === 'stage_mismatch') {
-        enrichedItems = enrichedItems.filter(i => i.hasStageMismatch);
-      }
-    }
-
-    if (jmref) {
-      const q = jmref.toLowerCase();
-      enrichedItems = enrichedItems.filter(i => 
-        (i.batch.batchNo || '').toLowerCase().includes(q) ||
-        (i.batch.jmrefNo || '').toLowerCase().includes(q) ||
-        (i.batch.partNo || '').toLowerCase().includes(q)
-      );
-    }
 
     // Sort by actual missing first, then deficit value descending
     enrichedItems.sort((a, b) => {
@@ -4876,6 +4931,7 @@ const ReportsModule = (() => {
 
     const dataRows = enrichedItems.map((item, idx) => {
       const b = item.batch;
+      const liveB = item.liveBatch || b;
       const rec = item.latestRec;
       const sess = item.latestSess;
 
@@ -4884,16 +4940,19 @@ const ReportsModule = (() => {
         statusText = item.hasStageMismatch ? 'Stage Shift (Found Elsewhere)' : 'Validated in Other Session';
       }
 
-      const liveB = (typeof DB !== 'undefined' && DB.Batches) ? (DB.Batches.find(b.id) || DB.Batches.find(b.batchNo) || b) : b;
-      const bStatus = liveB.status || b.status;
+      let liveStatusLabel = 'Active';
+      if (item.liveStatus === 'missing') liveStatusLabel = 'Missing';
+      else if (item.liveStatus === 'completed') liveStatusLabel = 'Completed (Store)';
+      else if (item.liveStatus === 'rejected') liveStatusLabel = 'Rejected';
+      else if (liveB.missingResolvedAt) liveStatusLabel = 'Active (Post-Audit Active)';
 
       const row = [
         idx + 1,
         b.batchNo || '-',
         b.jmrefNo || '-',
         b.partNo || '-',
-        bStatus === 'missing' ? 'Missing' : 'Active (Post-Audit Tx)',
-        STAGE_LABELS[b.currentStage] || b.currentStage || '-',
+        liveStatusLabel,
+        STAGE_LABELS[item.liveStage] || item.liveStage || '-',
         formatNum(item.expQty)
       ];
 
@@ -4935,7 +4994,7 @@ const ReportsModule = (() => {
             </div>
             <div class="text-xs text-muted mt-1">
               ${isAllSessions 
-                ? `Cross-checking all factory stages across all recorded sessions. Identifies batches scanned in any monthly session vs. actual missing everywhere.`
+                ? `Cross-checking all factory stages across all recorded sessions. Live DB statuses synced: ${formatNum(totalLiveActive)} Active, ${formatNum(totalLiveMissing)} Missing${totalLiveCompleted > 0 ? `, ${formatNum(totalLiveCompleted)} Completed` : ''}${totalLiveRejected > 0 ? `, ${formatNum(totalLiveRejected)} Rejected` : ''}.`
                 : `Scope: <strong>${primarySession.stageScope === 'all' ? 'All Factory & Store' : (STAGE_LABELS[primarySession.stageScope] || primarySession.stageScope)}</strong> | Auditor: <strong>${safeEscape(primarySession.auditorName || '—')}</strong> | Started: <strong>${(primarySession.startedAt || '').slice(0, 10)}</strong>`}
             </div>
           </div>
@@ -4947,31 +5006,36 @@ const ReportsModule = (() => {
         </div>
       </div>
 
-      <div class="stats-grid mb-6" style="grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:16px;">
-        <div class="stat-card" style="border-left:4px solid #ef4444;">
-          <div class="stat-label">${isAllSessions ? 'Unscanned Batches Across Sessions' : 'Missing in Session'}</div>
-          <div class="stat-value text-danger">${formatNum(totalMissingInSession)}</div>
-          <div class="text-xs text-muted mt-1">${isAllSessions ? 'Total unique batches unscanned in registered session' : 'Unscanned during this audit'}</div>
+      <div class="stats-grid mb-6" style="grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap:14px;">
+        <div class="stat-card" style="border-left:4px solid #64748b;">
+          <div class="stat-label">${isAllSessions ? 'Unscanned Batches' : 'Missing in Session'}</div>
+          <div class="stat-value" style="color:var(--text-main);">${formatNum(totalMissingInSession)}</div>
+          <div class="text-xs text-muted mt-1">${formatNum(totalMissingQtyInSession)} pcs total</div>
         </div>
-        <div class="stat-card" style="border-left:4px solid #10b981;">
-          <div class="stat-label">Validated in Other Sessions</div>
-          <div class="stat-value text-success">${formatNum(totalValidatedElsewhere)}</div>
-          <div class="text-xs text-muted mt-1">Physical count confirmed on factory floor</div>
+        <div class="stat-card" style="border-left:4px solid #16a34a;">
+          <div class="stat-label">✓ Live Active Batches</div>
+          <div class="stat-value text-success">${formatNum(totalLiveActive)}</div>
+          <div class="text-xs text-muted mt-1">${totalLiveCompleted > 0 ? `+ ${formatNum(totalLiveCompleted)} Completed (Store)` : 'Active WIP in DB'}</div>
         </div>
         <div class="stat-card" style="border-left:4px solid #dc2626;">
+          <div class="stat-label">⚠️ Live Missing Batches</div>
+          <div class="stat-value text-danger font-bold">${formatNum(totalLiveMissing)}</div>
+          <div class="text-xs text-muted mt-1">${totalLiveRejected > 0 ? `+ ${formatNum(totalLiveRejected)} Rejected` : 'Flagged Missing in DB'}</div>
+        </div>
+        <div class="stat-card" style="border-left:4px solid #10b981;">
+          <div class="stat-label">Validated Elsewhere</div>
+          <div class="stat-value text-success">${formatNum(totalValidatedElsewhere)}</div>
+          <div class="text-xs text-muted mt-1">Scanned in another session</div>
+        </div>
+        <div class="stat-card" style="border-left:4px solid #ef4444;">
           <div class="stat-label">🚨 Actual Missing Everywhere</div>
           <div class="stat-value text-danger font-bold">${formatNum(totalActualMissing)}</div>
-          <div class="text-xs text-danger mt-1 font-semibold">True physical floor deficit (Unscanned in ALL sessions)</div>
+          <div class="text-xs text-danger mt-1 font-semibold">Unscanned in ALL sessions</div>
         </div>
         <div class="stat-card" style="border-left:4px solid #f59e0b;">
           <div class="stat-label">Actual Deficit Pieces</div>
           <div class="stat-value text-amber">${formatNum(totalActualMissingQty)} pcs</div>
-          <div class="text-xs text-muted mt-1">Total pieces unaccounted</div>
-        </div>
-        <div class="stat-card" style="border-left:4px solid #7c3aed;">
-          <div class="stat-label">Est. Financial Deficit</div>
-          <div class="stat-value text-purple font-bold">₹${formatNum(Math.round(totalActualMissingVal))}</div>
-          <div class="text-xs text-muted mt-1">Based on master sales price</div>
+          <div class="text-xs text-muted mt-1">Est. Value: ₹${formatNum(Math.round(totalActualMissingVal))}</div>
         </div>
       </div>
     `;
@@ -4982,9 +5046,9 @@ const ReportsModule = (() => {
       <div class="card mb-6" style="padding:16px 20px;">
         <div class="flex items-center justify-between mb-3">
           <h4 class="font-bold text-sm" style="margin:0; color:var(--text-main);">
-            📊 Stage-Wise Missing vs. Cross-Session Verification Breakdown
+            📊 Stage-Wise Active / Missing &amp; Cross-Session Verification Breakdown
           </h4>
-          <span class="text-xs text-muted">Showing all stages with unscanned batches</span>
+          <span class="text-xs text-muted">Showing all stages matching filters</span>
         </div>
         
         <div class="table-wrap">
@@ -4992,7 +5056,10 @@ const ReportsModule = (() => {
             <thead>
               <tr style="background:rgba(0,0,0,0.02);">
                 <th>Stage Location</th>
-                <th>Unscanned in Session</th>
+                <th>Unscanned</th>
+                <th>✓ Active</th>
+                <th>🏪 Completed</th>
+                <th>⚠️ Missing</th>
                 <th>Validated Elsewhere</th>
                 <th>🚨 Actual Missing</th>
                 <th>Actual Deficit (Pcs)</th>
@@ -5002,11 +5069,14 @@ const ReportsModule = (() => {
             </thead>
             <tbody>
               ${stageBreakdownRows.length === 0 ? `
-                <tr><td colspan="7" class="text-center text-muted py-3">🎉 Zero missing batches across all stages!</td></tr>
+                <tr><td colspan="10" class="text-center text-muted py-3">🎉 Zero missing batches across all stages!</td></tr>
               ` : stageBreakdownRows.map(sb => `
                 <tr>
                   <td class="font-bold">${sb.icon} ${sb.label}</td>
                   <td>${sb.missingInSession} <span class="text-xs text-muted">(${formatNum(sb.missingQtyInSession)} pcs)</span></td>
+                  <td><span class="badge badge-green font-bold">${sb.liveActive}</span></td>
+                  <td><span class="badge badge-blue">${sb.liveCompleted}</span></td>
+                  <td><span class="badge ${sb.liveMissing > 0 ? 'badge-danger font-bold' : 'badge-gray'}">${sb.liveMissing}</span></td>
                   <td><span class="badge badge-green font-bold">${sb.validatedOther}</span></td>
                   <td><span class="badge ${sb.actualMissing > 0 ? 'badge-danger font-bold' : 'badge-gray'}">${sb.actualMissing}</span></td>
                   <td class="${sb.actualMissingQty > 0 ? 'text-danger font-bold' : 'text-muted'}">${formatNum(sb.actualMissingQty)}</td>
@@ -5017,6 +5087,26 @@ const ReportsModule = (() => {
                 </tr>
               `).join('')}
             </tbody>
+            ${stageBreakdownRows.length > 0 ? `
+              <tfoot>
+                <tr class="font-bold" style="background:rgba(0,0,0,0.03);">
+                  <td>TOTAL</td>
+                  <td>${formatNum(totalMissingInSession)} (${formatNum(totalMissingQtyInSession)} pcs)</td>
+                  <td class="text-success">${formatNum(totalLiveActive)}</td>
+                  <td class="text-blue">${formatNum(totalLiveCompleted)}</td>
+                  <td class="text-danger">${formatNum(totalLiveMissing)}</td>
+                  <td class="text-success">${formatNum(totalValidatedElsewhere)}</td>
+                  <td class="text-danger">${formatNum(totalActualMissing)}</td>
+                  <td class="text-danger">${formatNum(totalActualMissingQty)}</td>
+                  <td class="text-danger">₹${formatNum(Math.round(totalActualMissingVal))}</td>
+                  <td>
+                    <span class="badge ${totalActualMissing === 0 ? 'badge-green' : 'badge-amber'}">
+                      ${totalMissingInSession > 0 ? Math.round((totalValidatedElsewhere / totalMissingInSession) * 100) : 100}% Accounted
+                    </span>
+                  </td>
+                </tr>
+              </tfoot>
+            ` : ''}
           </table>
         </div>
       </div>
@@ -5027,10 +5117,10 @@ const ReportsModule = (() => {
       <div class="card" style="padding:16px 20px;">
         <div class="flex items-center justify-between mb-3" style="flex-wrap:wrap; gap:10px;">
           <h4 class="font-bold text-sm" style="margin:0; color:var(--text-main);">
-            📋 Missing Batches Detailed Audit Trail (${enrichedItems.length} entries)
+            📋 Missing Batches Detailed Audit Trail (${enrichedItems.length} entries &mdash; ${formatNum(totalLiveActive)} Active, ${formatNum(totalLiveMissing)} Missing${totalLiveCompleted > 0 ? `, ${formatNum(totalLiveCompleted)} Completed` : ''}${totalLiveRejected > 0 ? `, ${formatNum(totalLiveRejected)} Rejected` : ''})
           </h4>
           <div class="text-xs text-muted">
-            ${auditStatus ? `Filtered by: <strong>${auditStatus.replace('_', ' ').toUpperCase()}</strong>` : 'Showing all missing batches'}
+            ${auditStatus ? `Validation: <strong>${auditStatus.replace('_', ' ').toUpperCase()}</strong>` : 'All Validation Statuses'}${auditBatchStatus ? ` | Live Status: <strong>${auditBatchStatus.toUpperCase()}</strong>` : ''}
           </div>
         </div>
 
@@ -5059,6 +5149,7 @@ const ReportsModule = (() => {
                 <tr><td colspan="${isAllSessions ? 14 : 13}" class="text-center text-muted py-4">No missing batches match the current filter criteria.</td></tr>
               ` : enrichedItems.map((item, idx) => {
                 const b = item.batch;
+                const liveB = item.liveBatch || b;
                 const rec = item.latestRec;
                 const sess = item.latestSess;
 
@@ -5071,6 +5162,17 @@ const ReportsModule = (() => {
                   statusBadge = '<span class="badge badge-green font-bold" style="background:#d1fae5; color:#065f46; border:1px solid #a7f3d0;">✅ VALIDATED ELSEWHERE</span>';
                 }
 
+                let liveBadge = '';
+                if (item.liveStatus === 'missing') {
+                  liveBadge = '<span class="badge badge-danger font-bold" style="background:#fee2e2; color:#b91c1c; border:1px solid #fca5a5;">⚠️ Missing</span>';
+                } else if (item.liveStatus === 'completed') {
+                  liveBadge = '<span class="badge badge-blue font-bold">🏪 Completed (Store)</span>';
+                } else if (item.liveStatus === 'rejected') {
+                  liveBadge = '<span class="badge badge-gray font-bold">🚫 Rejected</span>';
+                } else {
+                  liveBadge = `<span class="badge badge-green font-bold" style="background:#d1fae5; color:#065f46; border:1px solid #a7f3d0;">✓ Active</span>${liveB.missingResolvedAt ? '<div class="text-xs text-success mt-0.5" style="font-size:10px;">Post-Audit Active</div>' : ''}`;
+                }
+
                 return `
                   <tr style="${item.isActualMissing ? 'background:rgba(239,68,68,0.02);' : ''}">
                     <td>${idx + 1}</td>
@@ -5081,18 +5183,8 @@ const ReportsModule = (() => {
                     </td>
                     <td><span class="badge badge-teal">${safeEscape(b.jmrefNo || '—')}</span></td>
                     <td class="font-semibold text-xs">${safeEscape(b.partNo || '—')}</td>
-                    <td>
-                      ${(() => {
-                        const liveB = (typeof DB !== 'undefined' && DB.Batches) ? (DB.Batches.find(b.id) || DB.Batches.find(b.batchNo) || b) : b;
-                        const bStatus = liveB.status || b.status;
-                        if (bStatus === 'missing') {
-                          return '<span class="badge badge-danger font-bold" style="background:#fee2e2; color:#b91c1c; border:1px solid #fca5a5;">⚠️ Missing</span>';
-                        } else {
-                          return `<span class="badge badge-green font-bold" style="background:#d1fae5; color:#065f46; border:1px solid #a7f3d0;">✓ Active</span>${liveB.missingResolvedAt ? '<div class="text-xs text-success mt-0.5" style="font-size:10px;">Post-Audit Active</div>' : ''}`;
-                        }
-                      })()}
-                    </td>
-                    <td><span class="stage-chip ${b.currentStage}">${STAGE_LABELS[b.currentStage] || b.currentStage}</span></td>
+                    <td>${liveBadge}</td>
+                    <td><span class="stage-chip ${item.liveStage}">${STAGE_LABELS[item.liveStage] || item.liveStage}</span></td>
                     <td class="font-bold">${formatNum(item.expQty)}</td>
                     ${isAllSessions ? `
                       <td class="text-xs">
@@ -10089,6 +10181,7 @@ const ReportsModule = (() => {
       vendorId: g('rpt-vendor'),
       auditSessionId: g('rpt-audit-session'),
       auditStatus: g('rpt-audit-status'),
+      auditBatchStatus: g('rpt-audit-batch-status'),
       status: g('rpt-status'),
       excludeAdmin: g('rpt-exclude-admin'),
       cftWip: g('rpt-cft-wip'),
@@ -10129,6 +10222,7 @@ const ReportsModule = (() => {
     setVal('rpt-vendor', saved.vendorId);
     setVal('rpt-audit-session', saved.auditSessionId);
     setVal('rpt-audit-status', saved.auditStatus);
+    setVal('rpt-audit-batch-status', saved.auditBatchStatus);
     setVal('rpt-status', saved.status);
     setVal('rpt-exclude-admin', saved.excludeAdmin);
     setVal('rpt-cft-wip', saved.cftWip);

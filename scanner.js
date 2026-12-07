@@ -538,12 +538,13 @@ const Scanner = (() => {
             </div>
 
             <!-- Manual Batch Number Entry Fallback -->
-            <div style="margin-top: 12px; width: 100%; border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 6px;">
-              <label style="font-size: 11.5px; font-weight: 600; color: var(--text-secondary);">Or enter batch number manually:</label>
+            <div style="margin-top: 12px; width: 100%; border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; position: relative;">
+              <label style="font-size: 11.5px; font-weight: 600; color: var(--text-secondary);">Or enter / search batch number (incl. Missing batches):</label>
               <div style="display: flex; gap: 6px; width: 100%;">
-                <input type="text" id="scanner-manual-input" class="form-control form-control-sm font-mono" placeholder="Type Batch No..." style="margin: 0; flex: 1;" onkeydown="if(event.key==='Enter') Scanner.submitManual()">
+                <input type="text" id="scanner-manual-input" class="form-control form-control-sm font-mono" placeholder="Type Batch No or IB No..." style="margin: 0; flex: 1;" oninput="Scanner.onManualInput(this.value)" onkeydown="if(event.key==='Enter') Scanner.submitManual()" autocomplete="off">
                 <button class="btn btn-primary btn-sm" onclick="Scanner.submitManual()" style="padding: 4px 12px; height: 32px;">Search</button>
               </div>
+              <div id="scanner-manual-results" class="hidden" style="max-height: 180px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-card); margin-top: 4px; padding: 4px;"></div>
             </div>
           </div>
           <div class="modal-footer" style="padding: 10px 16px; justify-content: center;">
@@ -564,11 +565,16 @@ const Scanner = (() => {
     // Wait 60ms for modal DOM display/paint so client dimensions are fully computed
     await new Promise(res => setTimeout(res, 60));
 
-    // Reset manual input
+    // Reset manual input & results
     const manualInp = document.getElementById('scanner-manual-input');
     if (manualInp) {
       manualInp.value = '';
       setTimeout(() => manualInp.focus(), 150);
+    }
+    const manualRes = document.getElementById('scanner-manual-results');
+    if (manualRes) {
+      manualRes.classList.add('hidden');
+      manualRes.innerHTML = '';
     }
 
     // Safely stop any previous scanning instance
@@ -787,6 +793,73 @@ const Scanner = (() => {
     await safelyStopScanner();
   }
 
+  function onManualInput(val, isRemoteUpdate = false) {
+    const resEl = document.getElementById('scanner-manual-results');
+    if (!resEl) return;
+    const q = (val || '').trim().toLowerCase();
+    if (q.length < 2 || typeof DB === 'undefined' || !DB.Batches) {
+      resEl.classList.add('hidden');
+      resEl.innerHTML = '';
+      return;
+    }
+
+    if (!isRemoteUpdate && typeof window.triggerBackgroundSearch === 'function') {
+      window.triggerBackgroundSearch(q, () => {
+        const inp = document.getElementById('scanner-manual-input');
+        if (inp && inp.value.trim().toLowerCase() === q) {
+          onManualInput(inp.value, true);
+        }
+      });
+    }
+
+    const qNorm = q.replace(/[\s\-_]/g, '');
+    const allBatches = DB.Batches.allIncludeArchived ? DB.Batches.allIncludeArchived() : DB.Batches.all();
+    const matches = allBatches.filter(b => {
+      if (!b) return false;
+      const bNo = String(b.batchNo || '').toLowerCase();
+      const bNoNorm = bNo.replace(/[\s\-_]/g, '');
+      const ib = b.internalBatchNo != null ? String(b.internalBatchNo).toLowerCase() : '';
+      const jm = String(b.jmrefNo || '').toLowerCase();
+      return bNo.includes(q) || (qNorm && bNoNorm.includes(qNorm)) || ib.includes(q) || jm.includes(q);
+    }).slice(0, 8);
+
+    if (!matches.length) {
+      resEl.innerHTML = `<div style="padding:8px; font-size:11.5px; color:var(--text-muted); text-align:center;">No local batch found yet — press Search to query Cloud</div>`;
+      resEl.classList.remove('hidden');
+      return;
+    }
+
+    const safeText = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    resEl.innerHTML = matches.map(b => {
+      const stageStr = b.currentStage || '—';
+      const statusBadge = b.status === 'missing'
+        ? `<span class="badge badge-red" style="font-size:10px; padding:1px 6px;">🚨 Missing</span>`
+        : (b.status === 'completed'
+          ? `<span class="badge badge-green" style="font-size:10px; padding:1px 6px;">Store</span>`
+          : (b.status === 'rejected'
+            ? `<span class="badge badge-red" style="font-size:10px; padding:1px 6px;">Rejected</span>`
+            : `<span class="badge badge-blue" style="font-size:10px; padding:1px 6px;">${safeText(stageStr)}</span>`));
+      const bNoEsc = safeText(b.batchNo).replace(/'/g, '&#39;');
+      return `
+        <div onclick="Scanner.selectSuggestion('${bNoEsc}')" style="padding:6px 8px; border-radius:6px; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; border-bottom:1px solid var(--border);" onmouseover="this.style.background='var(--bg-glass-hover)'" onmouseout="this.style.background='transparent'">
+          <div style="min-width:0; flex:1;">
+            <div style="font-weight:700; color:var(--primary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${safeText(b.batchNo)}</div>
+            <div style="font-size:10.5px; color:var(--text-muted);">${safeText(b.jmrefNo || '—')} &bull; Stage: ${safeText(stageStr)}${b.internalBatchNo != null ? ' &bull; IB: ' + safeText(b.internalBatchNo) : ''}</div>
+          </div>
+          <div style="flex-shrink:0; display:flex; align-items:center; gap:4px;">
+            ${statusBadge}
+          </div>
+        </div>`;
+    }).join('');
+    resEl.classList.remove('hidden');
+  }
+
+  function selectSuggestion(batchNo) {
+    const inp = document.getElementById('scanner-manual-input');
+    if (inp) inp.value = batchNo;
+    handleDecoded(batchNo);
+  }
+
   function submitManual() {
     const val = (document.getElementById('scanner-manual-input')?.value || '').trim();
     if (!val) {
@@ -800,6 +873,8 @@ const Scanner = (() => {
   return {
     start,
     stop,
+    onManualInput,
+    selectSuggestion,
     submitManual,
     switchCamera,
     toggleTorch,

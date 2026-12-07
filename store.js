@@ -208,8 +208,12 @@ const StoreModule = (() => {
   }
 
   // ── Render ─────────────────────────────────────────────────
-  function render() {
+  function render(preserveState = false) {
     currentPage = 1;
+    if (preserveState !== true) {
+      activeTab = 'inventory';
+      completedBatchSearch = '';
+    }
     const el = document.getElementById('content');
     const parts = DB.StoreInventory.allParts();
     const sales = DB.Sales.all();
@@ -799,7 +803,7 @@ const StoreModule = (() => {
       
       setTimeout(() => {
         window.preventAutoRefresh = false;
-        render();
+        render(true);
       }, 1500);
     }
 
@@ -823,15 +827,23 @@ const StoreModule = (() => {
       }
     }
     const sales = DB.Sales.all();
-    let batches = DB.Batches.all().filter(b => (b.status === 'completed' || b.currentStage === 'store') && b.status !== 'missing' && !b.isArchived);
+    const allBatchList = DB.Batches.allIncludeArchived ? DB.Batches.allIncludeArchived() : DB.Batches.all();
+    let batches = allBatchList.filter(b => (b.status === 'completed' || b.currentStage === 'store') && b.status !== 'missing' && !b.isArchived);
     
     if (completedBatchSearch) {
       const q = completedBatchSearch.toLowerCase();
+      const missingStoreMatches = allBatchList.filter(b =>
+        b.status === 'missing' && b.currentStage === 'store' && (
+          (b.batchNo || '').toLowerCase().includes(q) ||
+          (b.jmrefNo || '').toLowerCase().includes(q) ||
+          (b.partNo || '').toLowerCase().includes(q)
+        )
+      );
       batches = batches.filter(b => 
         (b.batchNo || '').toLowerCase().includes(q) || 
         (b.jmrefNo || '').toLowerCase().includes(q) || 
         (b.partNo || '').toLowerCase().includes(q)
-      );
+      ).concat(missingStoreMatches);
     }
 
     if (!batches.length) {
@@ -909,9 +921,12 @@ const StoreModule = (() => {
         const remainingQty = stats.remainingQty;
         const soldQty = stats.soldQty;
         const isDispatched = remainingQty === 0;
-        const statusBadge = isDispatched
-          ? '<span class="badge badge-gray">⚪ Dispatched</span>'
-          : '<span class="badge badge-green">🟢 In Store</span>';
+        const isMissing = b.status === 'missing';
+        const statusBadge = isMissing
+          ? `<span class="badge badge-red">🚨 Missing</span> <button class="btn btn-primary btn-xs" style="margin-left:6px;" onclick="StoreModule.reactivateMissingBatch('${b.id}')">⚡ Reactivate</button>`
+          : (isDispatched
+            ? '<span class="badge badge-gray">⚪ Dispatched</span>'
+            : '<span class="badge badge-green">🟢 In Store</span>');
 
         return `<tr>
           <td><input type="checkbox" class="bulk-stage-check" value="${b.id}" style="cursor:pointer;" onclick="event.stopPropagation()"></td>
@@ -933,9 +948,12 @@ const StoreModule = (() => {
             <h3>Completed Batches in Store</h3>
             <button class="btn btn-secondary btn-sm" onclick="App.bulkPrintStageSelected()" style="padding:4px 12px; height:32px; display:flex; align-items:center; gap:6px;">🖨️ Bulk Print</button>
           </div>
-          <div class="search-input" style="max-width: 250px; margin: 0;">
-            <span class="search-icon">&#128269;</span>
-            <input type="text" id="store-batch-search" class="form-control form-control-sm" placeholder="Search by Batch No..." value="${completedBatchSearch}" oninput="StoreModule.filterCompletedBatches(this.value)">
+          <div style="display:flex; align-items:center; gap:8px;">
+            <div class="search-input" style="max-width: 250px; margin: 0;">
+              <span class="search-icon">&#128269;</span>
+              <input type="text" id="store-batch-search" class="form-control form-control-sm" placeholder="Search by Batch No..." value="${completedBatchSearch}" oninput="StoreModule.filterCompletedBatches(this.value)">
+            </div>
+            <button class="btn btn-secondary btn-sm" onclick="Scanner.start('store-batch-search', (val) => StoreModule.filterCompletedBatches(val))" style="padding: 4px 8px; display: flex; align-items: center; justify-content: center; height: 32px;" title="Scan QR Code">📷</button>
           </div>
         </div>
         <div class="table-wrap">
@@ -970,17 +988,57 @@ const StoreModule = (() => {
       </div>`;
   }
 
-  function filterCompletedBatches(val) {
+  function filterCompletedBatches(val, isRemoteUpdate = false) {
     currentPage = 1;
     completedBatchSearch = val;
+    if (!isRemoteUpdate && val && window.triggerBackgroundSearch) {
+      window.triggerBackgroundSearch(val, () => {
+        const inp = document.getElementById('store-batch-search');
+        if (inp && inp.value === val) filterCompletedBatches(val, true);
+      });
+    }
+    if (activeTab !== 'batches') {
+      activeTab = 'batches';
+      document.querySelectorAll('#store-tabs .tab-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.tab === 'batches');
+      });
+    }
     const content = document.getElementById('store-content');
     if (content) {
       content.innerHTML = batchesTab();
       const inp = document.getElementById('store-batch-search');
       if (inp) {
         inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
+        try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch(e) {}
       }
+    }
+  }
+
+  async function reactivateMissingBatch(batchId) {
+    try {
+      const b = DB.Batches.find(batchId);
+      if (!b) return;
+      if (typeof DB.Batches.updateAsync === 'function') {
+        await DB.Batches.updateAsync(batchId, {
+          status: 'completed',
+          currentStage: 'store',
+          isArchived: false,
+          missingResolvedAt: new Date().toISOString()
+        });
+      } else {
+        DB.Batches.update(batchId, {
+          status: 'completed',
+          currentStage: 'store',
+          isArchived: false,
+          missingResolvedAt: new Date().toISOString()
+        });
+      }
+      showToast(`⚡ Batch ${b.batchNo} reactivated and restored to Store!`, 'success');
+      render(true);
+      switchTab('batches');
+    } catch (err) {
+      console.error('Reactivate store batch error:', err);
+      showToast('Failed to reactivate batch: ' + (err.message || err), 'error');
     }
   }
 
@@ -1711,6 +1769,7 @@ const StoreModule = (() => {
     confirmSales,
     _salesFilter,
     filterCompletedBatches,
+    reactivateMissingBatch,
     fifoBatches,
     fifoAvailable,
     buildFifoPrecomputed,

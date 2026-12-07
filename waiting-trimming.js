@@ -78,7 +78,7 @@ const WaitingTrimmingModule = (() => {
         currentPage = 1;
         document.querySelectorAll('#wt-tabs .tab-btn').forEach(b=>b.classList.remove('active'));
         btn.classList.add('active');
-        document.getElementById('wt-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(batches, lastRecordMap) : historyTab();
+        document.getElementById('wt-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(DB.Batches.byStage('waiting-trimming', pendingSearch), lastRecordMap) : historyTab();
       });
     });
   }
@@ -237,13 +237,19 @@ const WaitingTrimmingModule = (() => {
   }
 
   let _filterTimer = null;
-  function filterPending(val) {
+  function filterPending(val, isRemoteUpdate = false) {
     currentPage = 1;
     pendingSearch = val;
     if (_filterTimer) clearTimeout(_filterTimer);
     _filterTimer = setTimeout(() => {
+      if (!isRemoteUpdate && val && window.triggerBackgroundSearch) {
+        window.triggerBackgroundSearch(val, () => {
+          const inp = document.getElementById('wt-pending-search');
+          if (inp && inp.value === val) filterPending(val, true);
+        });
+      }
       const content = document.getElementById('wt-content');
-      const batches = DB.Batches.byStage('waiting-trimming');
+      const batches = DB.Batches.byStage('waiting-trimming', pendingSearch);
       if (content) {
         content.innerHTML = pendingTab(batches);
         const inp = document.getElementById('wt-pending-search');
@@ -253,7 +259,7 @@ const WaitingTrimmingModule = (() => {
           try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch(e) {}
         }
       }
-    }, 120);
+    }, isRemoteUpdate ? 0 : 120);
   }
 
   function filterHistory(val) {
@@ -346,7 +352,7 @@ const WaitingTrimmingModule = (() => {
     try {
       const batchId = document.getElementById('wt-process-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
-    if (!checkBatch || checkBatch.currentStage !== 'waiting-trimming' || checkBatch.status !== 'active') {
+    if (!checkBatch || checkBatch.currentStage !== 'waiting-trimming' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
       showToast('Error: This batch is no longer in the Waiting for Trimming stage or is inactive.', 'error');
       document.getElementById('wt-process-modal').classList.add('hidden');
       render();
@@ -387,7 +393,7 @@ const WaitingTrimmingModule = (() => {
         table: 'batches',
         id: batchId,
         expectedStage: 'waiting-trimming',
-        expectedStatus: 'active',
+        expectedStatus: ['active', 'missing'],
         changes: {
           currentStage: 'trimming',
           vendorId: vendorId
@@ -413,7 +419,7 @@ const WaitingTrimmingModule = (() => {
     currentPage = page;
     const activeTab = document.querySelector('#wt-tabs .tab-btn.active');
     const tabType = activeTab ? activeTab.dataset.tab : 'pending';
-    const batches = DB.Batches.byStage('waiting-trimming');
+    const batches = DB.Batches.byStage('waiting-trimming', pendingSearch);
     document.getElementById('wt-content').innerHTML = tabType === 'pending' ? pendingTab(batches) : historyTab();
   }
 

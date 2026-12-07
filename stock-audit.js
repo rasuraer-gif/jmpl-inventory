@@ -1844,9 +1844,12 @@ const StockAuditModule = (() => {
                 </td></tr>
               ` : pageItems.map((item, i) => {
                 const b = item.batch;
-                const liveBatch = (typeof DB !== 'undefined' && DB.Batches) ? (DB.Batches.find(b.id) || DB.Batches.find(b.batchNo) || b) : b;
+                const liveBatch = (typeof DB !== 'undefined' && DB.Batches) ? (DB.Batches.find(b.id) || (b.batchNo ? DB.Batches.find(b.batchNo) : null) || b) : b;
                 const batchStatus = liveBatch.status || b.status;
+                const liveStage = liveBatch.currentStage || b.currentStage;
                 const isMissingStatus = (batchStatus === 'missing');
+                const isCompletedStatus = (batchStatus === 'completed' || liveStage === 'store');
+                const isRejectedStatus = (batchStatus === 'rejected');
 
                 return `
                   <tr>
@@ -1862,12 +1865,16 @@ const StockAuditModule = (() => {
                       <div class="text-xs text-muted mt-0.5">${b.partNo || '—'}</div>
                     </td>
                     <td>
-                      <span class="stage-chip ${b.currentStage}">${(STAGE_LABELS[b.currentStage] || b.currentStage || '—').toUpperCase()}</span>
+                      <span class="stage-chip ${liveStage}">${(STAGE_LABELS[liveStage] || liveStage || '—').toUpperCase()}</span>
                     </td>
                     <td>
                       ${isMissingStatus ? `
                         <span class="badge badge-red font-bold" style="font-size:11px; padding:3px 8px;">⚠️ Missing</span>
                         <div class="text-xs text-danger mt-0.5 font-semibold">Audit Discrepancy</div>
+                      ` : isCompletedStatus ? `
+                        <span class="badge badge-blue font-bold" style="font-size:11px; padding:3px 8px;">🏪 Completed (Store)</span>
+                      ` : isRejectedStatus ? `
+                        <span class="badge badge-gray font-bold" style="font-size:11px; padding:3px 8px;">🚫 Rejected</span>
                       ` : `
                         <span class="badge badge-green font-bold" style="font-size:11px; padding:3px 8px;">✓ Active</span>
                         ${liveBatch.missingResolvedAt ? `<div class="text-xs text-success mt-0.5 font-semibold">Post-Audit Active</div>` : ''}

@@ -47,7 +47,7 @@ const ProductionModule = (() => {
   }
 
   function renderStats() {
-    const batches = DB.Batches.all();
+    const batches = DB.Batches.all().filter(b => b && b.status !== 'missing');
     const activeList = batches.filter(b => b.currentStage === 'production' && b.status === 'active');
     const active = activeList.length;
     const totalQty = activeList.reduce((sum, b) => sum + (b.initialQty || 0), 0);
@@ -73,7 +73,7 @@ const ProductionModule = (() => {
   }
 
   function activeBatchesTab() {
-    let batches = DB.Batches.byStage('production');
+    let batches = DB.Batches.byStage('production', pendingSearch);
     batches.sort((a, b) => ((Number(b.internalBatchNo) || 0) - (Number(a.internalBatchNo) || 0)) || (b.createdAt || '').localeCompare(a.createdAt || ''));
     if (pendingSearch) {
       const q = pendingSearch.toLowerCase();
@@ -714,7 +714,7 @@ const ProductionModule = (() => {
     try {
       const batchId = document.getElementById('move-batch-id').value;
       const checkBatch = DB.Batches.find(batchId);
-      if (!checkBatch || checkBatch.currentStage !== 'production' || checkBatch.status !== 'active') {
+      if (!checkBatch || checkBatch.currentStage !== 'production' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
         showToast('Error: This batch is no longer in the Production stage or is inactive.', 'error');
         document.getElementById('prod-move-modal').classList.add('hidden');
         render();
@@ -772,7 +772,7 @@ const ProductionModule = (() => {
             table: 'batches',
             id: _activeBatch.id,
             expectedStage: 'production',
-            expectedStatus: 'active',
+            expectedStatus: ['active', 'missing'],
             changes: {
               initialQty: remainingQty,
               status: remainingQty === 0 ? 'completed' : 'active',
@@ -855,7 +855,7 @@ const ProductionModule = (() => {
 
       const moveOps = [
         { type: 'insert', table: 'stageRecords', record: { batchId, stage:'production', inputQty, outputQty, lossQty, vendorId: vendorId || '', movedTo:destination, movedFrom:'production', date:dateStr, recordedBy:session?.userId, notes } },
-        { type: 'update', table: 'batches', id: batchId, expectedStage: 'production', expectedStatus: 'active', changes: { currentStage: destination, initialQty: outputQty, vendorId: vendorId || '' } }
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'production', expectedStatus: ['active', 'missing'], changes: { currentStage: destination, initialQty: outputQty, vendorId: vendorId || '' } }
       ];
       if (lossQty > 0) {
         moveOps.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'production', lossQty, date:dateStr, jmrefNo:batch.jmrefNo, partNo:batch.partNo } });
@@ -892,7 +892,7 @@ const ProductionModule = (() => {
       const batch = DB.Batches.find(batchId);
       await DB.commitBatchAsync([
         { type: 'insert', table: 'rejectionTracker', record: { batchId, stage:'production', qty: batch?.initialQty||0, date: new Date().toISOString(), reason, rejectedBy: session?.userId } },
-        { type: 'update', table: 'batches', id: batchId, expectedStage: 'production', expectedStatus: 'active', changes: { status:'rejected' } }
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'production', expectedStatus: ['active', 'missing'], changes: { status:'rejected' } }
       ]);
       document.getElementById('prod-reject-modal').classList.add('hidden');
       showToast('Batch rejected and recorded', 'success');

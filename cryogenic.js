@@ -44,7 +44,7 @@ const CryogenicModule = (() => {
         currentPage = 1;
         document.querySelectorAll('#cryo-tabs .tab-btn').forEach(b=>b.classList.remove('active'));
         btn.classList.add('active');
-        document.getElementById('cryo-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(batches) : historyTab();
+        document.getElementById('cryo-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(DB.Batches.byStage('cryogenic', pendingSearch)) : historyTab();
       });
     });
   }
@@ -397,7 +397,7 @@ const CryogenicModule = (() => {
     try {
       const batchId = document.getElementById('cryo-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
-    if (!checkBatch || checkBatch.currentStage !== 'cryogenic' || checkBatch.status !== 'active') {
+    if (!checkBatch || checkBatch.currentStage !== 'cryogenic' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
       showToast('Error: This batch is no longer in the Cryogenic stage or is inactive.', 'error');
       document.getElementById('cryo-process-modal').classList.add('hidden');
       render();
@@ -455,7 +455,7 @@ const CryogenicModule = (() => {
           table: 'batches',
           id: _activeBatch.id,
           expectedStage: 'cryogenic',
-          expectedStatus: 'active',
+          expectedStatus: ['active', 'missing'],
           changes: {
             initialQty: remainingQty,
             status: remainingQty === 0 ? 'completed' : 'active',
@@ -547,7 +547,7 @@ const CryogenicModule = (() => {
 
     const ops = [
       { type: 'insert', table: 'stageRecords', record: { batchId, stage:'cryogenic', inputQty, outputQty, lossQty, vendorId: vendorId || '', movedTo:destination, movedFrom:'cryogenic', date:dateStr, recordedBy:session?.userId, notes:notes } },
-      { type: 'update', table: 'batches', id: batchId, expectedStage: 'cryogenic', expectedStatus: 'active', changes: { currentStage:destination, vendorId: vendorId || '' } }
+      { type: 'update', table: 'batches', id: batchId, expectedStage: 'cryogenic', expectedStatus: ['active', 'missing'], changes: { currentStage:destination, vendorId: vendorId || '' } }
     ];
     if (lossQty > 0) ops.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'cryogenic', lossQty, date:dateStr, jmrefNo:batch?.jmrefNo, partNo:batch?.partNo } });
     await DB.commitBatchAsync(ops);
@@ -579,7 +579,7 @@ const CryogenicModule = (() => {
       const batch = DB.Batches.find(batchId) || {};
       await DB.commitBatchAsync([
         { type: 'insert', table: 'rejectionTracker', record: { batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'cryogenic', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session?.userId } },
-        { type: 'update', table: 'batches', id: batchId, expectedStage: 'cryogenic', expectedStatus: 'active', changes: { status:'rejected' } }
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'cryogenic', expectedStatus: ['active', 'missing'], changes: { status:'rejected' } }
       ]);
       document.getElementById('cryo-reject-modal').classList.add('hidden');
       showToast('Batch rejected', 'success');
@@ -590,14 +590,20 @@ const CryogenicModule = (() => {
     }
   }
   let _filterTimer = null;
-  function filterPending(val) {
+  function filterPending(val, isRemoteUpdate = false) {
     currentPage = 1;
     pendingSearch = val;
     if (_filterTimer) clearTimeout(_filterTimer);
     _filterTimer = setTimeout(() => {
+      if (!isRemoteUpdate && val && window.triggerBackgroundSearch) {
+        window.triggerBackgroundSearch(val, () => {
+          const inp = document.getElementById('cryo-pending-search');
+          if (inp && inp.value === val) filterPending(val, true);
+        });
+      }
       const content = document.getElementById('cryo-content');
       if (content) {
-        const batches = DB.Batches.byStage('cryogenic');
+        const batches = DB.Batches.byStage('cryogenic', pendingSearch);
         content.innerHTML = pendingTab(batches);
         const inp = document.getElementById('cryo-pending-search');
         if (inp) {
@@ -606,14 +612,14 @@ const CryogenicModule = (() => {
           try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch(e) {}
         }
       }
-    }, 120);
+    }, isRemoteUpdate ? 0 : 120);
   }
 
   function changePage(page) {
     currentPage = page;
     const activeTab = document.querySelector('#cryo-tabs .tab-btn.active');
     const tabType = activeTab ? activeTab.dataset.tab : 'pending';
-    const batches = DB.Batches.byStage('cryogenic');
+    const batches = DB.Batches.byStage('cryogenic', pendingSearch);
     document.getElementById('cryo-content').innerHTML = tabType === 'pending' ? pendingTab(batches) : historyTab();
   }
 

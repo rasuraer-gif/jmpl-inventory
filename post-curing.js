@@ -46,7 +46,7 @@ const PostCuringModule = (() => {
         currentPage = 1;
         document.querySelectorAll('#pc-tabs .tab-btn').forEach(b=>b.classList.remove('active'));
         btn.classList.add('active');
-        document.getElementById('pc-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(batches) : historyTab();
+        document.getElementById('pc-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(DB.Batches.byStage('post-curing', pendingSearch)) : historyTab();
       });
     });
   }
@@ -383,7 +383,7 @@ const PostCuringModule = (() => {
     try {
       const batchId = document.getElementById('pc-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
-    if (!checkBatch || checkBatch.currentStage !== 'post-curing' || checkBatch.status !== 'active') {
+    if (!checkBatch || checkBatch.currentStage !== 'post-curing' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
       showToast('Error: This batch is no longer in the Post Curing stage or is inactive.', 'error');
       document.getElementById('pc-process-modal').classList.add('hidden');
       render();
@@ -441,7 +441,7 @@ const PostCuringModule = (() => {
           table: 'batches',
           id: _activeBatch.id,
           expectedStage: 'post-curing',
-          expectedStatus: 'active',
+          expectedStatus: ['active', 'missing'],
           changes: {
             initialQty: remainingQty,
             status: remainingQty === 0 ? 'completed' : 'active',
@@ -521,7 +521,7 @@ const PostCuringModule = (() => {
 
     const ops = [
       { type: 'insert', table: 'stageRecords', record: { batchId, stage:'post-curing', inputQty:_pcInputQty, outputQty, lossQty, movedTo:'waiting-visual', movedFrom:'post-curing', date:dateStr, recordedBy:session&&session.userId, notes:notes } },
-      { type: 'update', table: 'batches', id: batchId, expectedStage: 'post-curing', expectedStatus: 'active', changes: { currentStage:'waiting-visual' } }
+      { type: 'update', table: 'batches', id: batchId, expectedStage: 'post-curing', expectedStatus: ['active', 'missing'], changes: { currentStage:'waiting-visual' } }
     ];
     if (lossQty > 0) ops.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'post-curing', lossQty, date:dateStr, jmrefNo:batch&&batch.jmrefNo, partNo:batch&&batch.partNo } });
     await DB.commitBatchAsync(ops);
@@ -554,7 +554,7 @@ const PostCuringModule = (() => {
       const session = Auth.getSession();
       await DB.commitBatchAsync([
         { type: 'insert', table: 'rejectionTracker', record: { batchId, stage:'post-curing', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session&&session.userId } },
-        { type: 'update', table: 'batches', id: batchId, expectedStage: 'post-curing', expectedStatus: 'active', changes: { status:'rejected' } }
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'post-curing', expectedStatus: ['active', 'missing'], changes: { status:'rejected' } }
       ]);
       document.getElementById('pc-reject-modal').classList.add('hidden');
       showToast('Batch rejected', 'success');
@@ -566,14 +566,20 @@ const PostCuringModule = (() => {
   }
 
   let _filterTimer = null;
-  function filterPending(val) {
+  function filterPending(val, isRemoteUpdate = false) {
     currentPage = 1;
     pendingSearch = val;
     if (_filterTimer) clearTimeout(_filterTimer);
     _filterTimer = setTimeout(() => {
+      if (!isRemoteUpdate && val && window.triggerBackgroundSearch) {
+        window.triggerBackgroundSearch(val, () => {
+          const inp = document.getElementById('pc-pending-search');
+          if (inp && inp.value === val) filterPending(val, true);
+        });
+      }
       const content = document.getElementById('pc-content');
       if (content) {
-        const batches = DB.Batches.byStage('post-curing');
+        const batches = DB.Batches.byStage('post-curing', pendingSearch);
         content.innerHTML = pendingTab(batches);
         const inp = document.getElementById('pc-pending-search');
         if (inp) {
@@ -582,14 +588,14 @@ const PostCuringModule = (() => {
           try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch(e) {}
         }
       }
-    }, 120);
+    }, isRemoteUpdate ? 0 : 120);
   }
 
   function changePage(page) {
     currentPage = page;
     const activeTab = document.querySelector('#pc-tabs .tab-btn.active');
     const tabType = activeTab ? activeTab.dataset.tab : 'pending';
-    const batches = DB.Batches.byStage('post-curing');
+    const batches = DB.Batches.byStage('post-curing', pendingSearch);
     document.getElementById('pc-content').innerHTML = tabType === 'pending' ? pendingTab(batches) : historyTab();
   }
 

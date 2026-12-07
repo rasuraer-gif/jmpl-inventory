@@ -189,7 +189,9 @@ const QuickMovementModule = (() => {
       document.getElementById('quick-batch-form-area').innerHTML = renderBatchForm();
       return;
     }
-    const b = DB.Batches.all().find(x => x.batchNo && x.batchNo.toLowerCase() === clean.toLowerCase() && x.status === 'active');
+    const list = DB.Batches.allIncludeArchived ? DB.Batches.allIncludeArchived() : DB.Batches.all();
+    const qLower = clean.toLowerCase();
+    const b = list.find(x => x.batchNo && x.batchNo.toLowerCase() === qLower && (x.status === 'active' || x.status === 'missing'));
     if (b) {
       setActiveBatch(b);
     }
@@ -202,7 +204,8 @@ const QuickMovementModule = (() => {
       return;
     }
 
-    let b = DB.Batches.all().find(x => x.batchNo && x.batchNo.toLowerCase() === clean.toLowerCase());
+    const list = DB.Batches.allIncludeArchived ? DB.Batches.allIncludeArchived() : DB.Batches.all();
+    let b = list.find(x => x.batchNo && x.batchNo.toLowerCase() === clean.toLowerCase());
     if (!b && DB.Batches.fetchRemoteByNo) {
       b = await DB.Batches.fetchRemoteByNo(clean).catch(() => null);
     }
@@ -222,9 +225,12 @@ const QuickMovementModule = (() => {
       } catch (e) {}
     }
 
-    if (b.status !== 'active') {
+    if (b.status !== 'active' && b.status !== 'missing') {
       showToast(`Batch ${b.batchNo} is already ${b.status || 'inactive'} (stage: ${b.currentStage})`, 'warning');
       return;
+    }
+    if (b.status === 'missing') {
+      showToast(`🚨 Missing batch ${b.batchNo} loaded (${STAGE_LABELS[b.currentStage] || b.currentStage}) — moving will reactivate it!`, 'warning');
     }
     setActiveBatch(b);
   }
@@ -289,7 +295,9 @@ const QuickMovementModule = (() => {
               Part: <strong>${b.partNo || '—'}</strong> | JMREF: <span class="badge badge-teal" style="font-size:10px;">${b.jmrefNo || '—'}</span>
             </div>
           </div>
-          <span class="badge badge-green" style="font-size: 12px; padding: 4px 10px;">Active Batch</span>
+          ${b.status === 'missing'
+            ? '<span class="badge badge-red" style="font-size: 12px; padding: 4px 10px;">🚨 Missing (Reactivates on Move)</span>'
+            : '<span class="badge badge-green" style="font-size: 12px; padding: 4px 10px;">Active Batch</span>'}
         </div>
 
         <div class="card-body">

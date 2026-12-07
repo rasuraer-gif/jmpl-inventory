@@ -58,7 +58,7 @@ const DeflashingModule = (() => {
         currentPage = 1;
         document.querySelectorAll('#de-tabs .tab-btn').forEach(b=>b.classList.remove('active'));
         btn.classList.add('active');
-        document.getElementById('de-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(batches) : historyTab();
+        document.getElementById('de-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(DB.Batches.byStage('deflashing', pendingSearch)) : historyTab();
       });
     });
   }
@@ -444,7 +444,7 @@ const DeflashingModule = (() => {
     try {
       const batchId = document.getElementById('de-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
-    if (!checkBatch || checkBatch.currentStage !== 'deflashing' || checkBatch.status !== 'active') {
+    if (!checkBatch || checkBatch.currentStage !== 'deflashing' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
       showToast('Error: This batch is no longer in the DE Flashing stage or is inactive.', 'error');
       document.getElementById('def-process-modal').classList.add('hidden');
       render();
@@ -506,7 +506,7 @@ const DeflashingModule = (() => {
           table: 'batches',
           id: _activeBatch.id,
           expectedStage: 'deflashing',
-          expectedStatus: 'active',
+          expectedStatus: ['active', 'missing'],
           changes: {
             initialQty: remainingQty,
             status: remainingQty === 0 ? 'completed' : 'active',
@@ -587,7 +587,7 @@ const DeflashingModule = (() => {
 
     const ops = [
       { type: 'insert', table: 'stageRecords', record: { batchId, stage:'deflashing', inputQty:_deInputQty, outputQty, lossQty, vendorId: finalVendorId, movedTo:destination, movedFrom:'deflashing', date:dateStr, recordedBy:session?.userId, notes:notes } },
-      { type: 'update', table: 'batches', id: batchId, expectedStage: 'deflashing', expectedStatus: 'active', changes: { currentStage:destination } }
+      { type: 'update', table: 'batches', id: batchId, expectedStage: 'deflashing', expectedStatus: ['active', 'missing'], changes: { currentStage:destination } }
     ];
     if (lossQty > 0) ops.push({ type: 'insert', table: 'lossTracker', record: { batchId, stage:'deflashing', lossQty, date:dateStr, jmrefNo:batch?.jmrefNo, partNo:batch?.partNo } });
     await DB.commitBatchAsync(ops);
@@ -619,7 +619,7 @@ const DeflashingModule = (() => {
       const batch = DB.Batches.find(batchId) || {};
       await DB.commitBatchAsync([
         { type: 'insert', table: 'rejectionTracker', record: { batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'deflashing', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session?.userId } },
-        { type: 'update', table: 'batches', id: batchId, expectedStage: 'deflashing', expectedStatus: 'active', changes: { status:'rejected' } }
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'deflashing', expectedStatus: ['active', 'missing'], changes: { status:'rejected' } }
       ]);
       document.getElementById('de-reject-modal').classList.add('hidden');
       showToast('Batch rejected', 'success');
@@ -630,14 +630,20 @@ const DeflashingModule = (() => {
     }
   }
   let _filterTimer = null;
-  function filterPending(val) {
+  function filterPending(val, isRemoteUpdate = false) {
     currentPage = 1;
     pendingSearch = val;
     if (_filterTimer) clearTimeout(_filterTimer);
     _filterTimer = setTimeout(() => {
+      if (!isRemoteUpdate && val && window.triggerBackgroundSearch) {
+        window.triggerBackgroundSearch(val, () => {
+          const inp = document.getElementById('de-pending-search');
+          if (inp && inp.value === val) filterPending(val, true);
+        });
+      }
       const content = document.getElementById('de-content');
       if (content) {
-        const batches = DB.Batches.byStage('deflashing');
+        const batches = DB.Batches.byStage('deflashing', pendingSearch);
         content.innerHTML = pendingTab(batches);
         const inp = document.getElementById('de-pending-search');
         if (inp) {
@@ -646,14 +652,14 @@ const DeflashingModule = (() => {
           try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch(e) {}
         }
       }
-    }, 120);
+    }, isRemoteUpdate ? 0 : 120);
   }
 
   function changePage(page) {
     currentPage = page;
     const activeTab = document.querySelector('#de-tabs .tab-btn.active');
     const tabType = activeTab ? activeTab.dataset.tab : 'pending';
-    const batches = DB.Batches.byStage('deflashing');
+    const batches = DB.Batches.byStage('deflashing', pendingSearch);
     document.getElementById('de-content').innerHTML = tabType === 'pending' ? pendingTab(batches) : historyTab();
   }
 

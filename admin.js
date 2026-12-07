@@ -1364,6 +1364,8 @@ const AdminModule = (() => {
     _cachedMismatches = mismatches;
 
     const count = mismatches.length;
+    const rankMap = (DB.Batches && DB.Batches.STAGE_PROGRESSION_RANK) || {};
+    const forwardCount = mismatches.filter(m => !m.isDowngrade && (rankMap[m.expectedStage] || 0) >= (rankMap[m.currentStage] || 0)).length;
     const rowsHtml = mismatches.map(m => {
       const b = m.batch;
       const lr = m.lastRecord || {};
@@ -1371,13 +1373,14 @@ const AdminModule = (() => {
       const expLabel = MISMATCH_STAGE_LABELS[m.expectedStage] || m.expectedStage || '—';
       const moveDate = lr.date || (lr.createdAt ? lr.createdAt.slice(0, 10) : '—');
       const fromLabel = MISMATCH_STAGE_LABELS[lr.movedFrom || lr.stage] || lr.movedFrom || lr.stage || '—';
+      const isDowngrade = Boolean(m.isDowngrade || ((rankMap[m.expectedStage] || 0) < (rankMap[m.currentStage] || 0)));
       return `
         <tr>
           <td class="font-semibold">${typeof App !== 'undefined' && App.formatBatchCell ? App.formatBatchCell(b.batchNo, b.internalBatchNo) : b.batchNo}</td>
           <td class="text-muted">${b.jmrefNo || '—'}</td>
           <td>${b.partNo || '—'}</td>
           <td><span class="badge badge-red">${curLabel}</span></td>
-          <td><span class="badge badge-green">${expLabel}</span></td>
+          <td><span class="badge ${isDowngrade ? 'badge-amber' : 'badge-green'}">${expLabel}${isDowngrade ? ' (Rework)' : ''}</span></td>
           <td class="text-xs text-muted">${fromLabel} ➔ ${expLabel} (${moveDate})</td>
           <td>
             <button class="btn btn-primary btn-xs" onclick="AdminModule.syncSingleBatchStage('${b.id}', '${m.expectedStage}')">✅ Sync</button>
@@ -1397,7 +1400,7 @@ const AdminModule = (() => {
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button id="admin-deep-scan-btn" class="btn btn-secondary btn-xs" onclick="AdminModule.deepScanStageMismatches()">🌐 Deep Cloud Scan (90 Days)</button>
-            ${count > 0 ? `<button id="admin-sync-all-btn" class="btn btn-amber btn-xs font-bold" onclick="AdminModule.syncAllMismatchedStages()">🔄 Sync All (${count})</button>` : ''}
+            ${forwardCount > 0 ? `<button id="admin-sync-all-btn" class="btn btn-amber btn-xs font-bold" onclick="AdminModule.syncAllMismatchedStages()">🔄 Sync All (${forwardCount})</button>` : ''}
           </div>
         </div>
         ${count > 0 ? `
@@ -1450,6 +1453,10 @@ const AdminModule = (() => {
       const mismatches = _cachedMismatches || (DB.Batches.findStageMismatches ? DB.Batches.findStageMismatches() : []);
       const item = mismatches.find(m => m.batch.id === batchId);
       await DB.Batches.syncStageFromRecords(batchId, expectedStage, item ? item.lastRecord : null);
+      if (DB.AuditLogs && DB.AuditLogs.log) {
+        const session = typeof Auth !== 'undefined' ? Auth.getSession() : null;
+        DB.AuditLogs.log('Stage Sync', 'admin', `Synced batch ${item?.batch?.batchNo || batchId} from ${item?.currentStage || '?'} to ${expectedStage}`, session?.username || 'admin');
+      }
       _cachedMismatches = DB.Batches.findStageMismatches();
       const container = document.getElementById('admin-stage-mismatch-container');
       if (container) container.innerHTML = renderStageMismatchCard(_cachedMismatches);
@@ -1463,23 +1470,46 @@ const AdminModule = (() => {
   }
 
   async function syncAllMismatchedStages() {
-    const mismatches = _cachedMismatches || (DB.Batches.findStageMismatches ? DB.Batches.findStageMismatches() : []);
+    if (DB.Batches && typeof DB.Batches.fetchMissingStageRecordsForActive === 'function') {
+      await DB.Batches.fetchMissingStageRecordsForActive().catch(() => {});
+    }
+    const mismatches = (DB.Batches.findStageMismatches ? DB.Batches.findStageMismatches() : null) || _cachedMismatches || [];
+    _cachedMismatches = mismatches;
     if (!mismatches.length) { showToast('No mismatches to sync', 'info'); return; }
-    if (!confirm(`Sync ${mismatches.length} batch(es) to their latest recorded stage?`)) return;
+
+    // Bulk Sync All only advances batches forward/laterally; explicit backward reworks must be reviewed individually
+    const rankMap = DB.Batches.STAGE_PROGRESSION_RANK || {};
+    const forwardMismatches = mismatches.filter(m => (rankMap[m.expectedStage] || 0) >= (rankMap[m.currentStage] || 0));
+    const skippedBackward = mismatches.length - forwardMismatches.length;
+
+    if (!forwardMismatches.length) {
+      showToast(`Skipped ${skippedBackward} backward stage mismatch(es) to prevent accidental rollbacks. Review them individually.`, 'warning');
+      return;
+    }
+
+    const confirmMsg = skippedBackward > 0
+      ? `Sync ${forwardMismatches.length} forward batch(es) to their latest recorded stage? (${skippedBackward} backward item(s) will be skipped for safety)`
+      : `Sync ${forwardMismatches.length} batch(es) to their latest recorded stage?`;
+    if (!confirm(confirmMsg)) return;
+
     const btn = document.getElementById('admin-sync-all-btn');
     if (btn) { btn.disabled = true; btn.textContent = 'Syncing...'; }
     try {
       let fixed = 0;
-      for (const m of mismatches) {
+      for (const m of forwardMismatches) {
         await DB.Batches.syncStageFromRecords(m.batch.id, m.expectedStage, m.lastRecord);
         fixed++;
+      }
+      if (DB.AuditLogs && DB.AuditLogs.log) {
+        const session = typeof Auth !== 'undefined' ? Auth.getSession() : null;
+        DB.AuditLogs.log('Bulk Stage Sync', 'admin', `Synced ${fixed} forward mismatch(es); skipped ${skippedBackward} backward item(s)`, session?.username || 'admin');
       }
       _cachedMismatches = DB.Batches.findStageMismatches();
       const container = document.getElementById('admin-stage-mismatch-container');
       if (container) container.innerHTML = renderStageMismatchCard(_cachedMismatches);
       const searchInput = document.getElementById('admin-batch-search');
       filterAdminBatches(searchInput ? searchInput.value : '', false);
-      showToast(`Successfully synced ${fixed} batch(es) to their latest stage!`, 'success');
+      showToast(`Successfully synced ${fixed} batch(es) to their latest stage!${skippedBackward > 0 ? ` (${skippedBackward} backward skipped)` : ''}`, 'success');
     } catch (e) {
       console.error(e);
       showToast('Bulk sync error: ' + (e.message || e), 'error');

@@ -67,7 +67,7 @@ const VisualModule = (() => {
         currentPage = 1;
         document.querySelectorAll('#vis-tabs .tab-btn').forEach(b=>b.classList.remove('active'));
         btn.classList.add('active');
-        document.getElementById('vis-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(batches) : historyTab();
+        document.getElementById('vis-content').innerHTML = btn.dataset.tab==='pending' ? pendingTab(DB.Batches.byStage('visual', pendingSearch)) : historyTab();
       });
     });
   }
@@ -607,7 +607,7 @@ const VisualModule = (() => {
     try {
       const batchId = document.getElementById('vis-batch-id').value;
     const checkBatch = DB.Batches.find(batchId);
-    if (!checkBatch || checkBatch.currentStage !== 'visual' || checkBatch.status !== 'active') {
+    if (!checkBatch || checkBatch.currentStage !== 'visual' || (checkBatch.status !== 'active' && checkBatch.status !== 'missing')) {
       showToast('Error: This batch is no longer in the Visual Inspection stage or is inactive.', 'error');
       document.getElementById('vis-process-modal').classList.add('hidden');
       render();
@@ -676,7 +676,7 @@ const VisualModule = (() => {
           table: 'batches',
           id: _activeBatch.id,
           expectedStage: 'visual',
-          expectedStatus: 'active',
+          expectedStatus: ['active', 'missing'],
           changes: {
             initialQty: remainingQty,
             status: remainingQty === 0 ? 'completed' : 'active',
@@ -989,7 +989,7 @@ const VisualModule = (() => {
         table: 'batches',
         id: batchId,
         expectedStage: 'visual',
-        expectedStatus: 'active',
+        expectedStatus: ['active', 'missing'],
         changes: {
           status: 'completed',
           initialQty: 0,
@@ -1004,7 +1004,7 @@ const VisualModule = (() => {
         table: 'batches',
         id: batchId,
         expectedStage: 'visual',
-        expectedStatus: 'active',
+        expectedStatus: ['active', 'missing'],
         changes: { currentStage:destination, initialQty: outputQty, currentQty: outputQty, remainingQty: outputQty }
       });
     }
@@ -1060,7 +1060,7 @@ const VisualModule = (() => {
       const batch = DB.Batches.find(batchId) || {};
       await DB.commitBatchAsync([
         { type: 'insert', table: 'rejectionTracker', record: { batchId, batchNo: batch.batchNo||'', jmrefNo: batch.jmrefNo||'', partNo: batch.partNo||'', stage:'visual', qty:getInputQty(batchId), date:new Date().toISOString(), reason, rejectedBy:session?.userId } },
-        { type: 'update', table: 'batches', id: batchId, expectedStage: 'visual', expectedStatus: 'active', changes: { status:'rejected' } }
+        { type: 'update', table: 'batches', id: batchId, expectedStage: 'visual', expectedStatus: ['active', 'missing'], changes: { status:'rejected' } }
       ]);
       document.getElementById('vis-reject-modal').classList.add('hidden');
       showToast('Batch rejected', 'success');
@@ -1091,7 +1091,8 @@ const VisualModule = (() => {
       }
       const content = document.getElementById('vis-content');
       if (content) {
-        const batches = DB.Batches.byStage('visual');
+        document.querySelectorAll('#vis-tabs .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'pending'));
+        const batches = DB.Batches.byStage('visual', pendingSearch);
         content.innerHTML = pendingTab(batches);
         const inp = document.getElementById('vis-pending-search');
         if (inp) {
@@ -1107,7 +1108,7 @@ const VisualModule = (() => {
     currentPage = page;
     const activeTab = document.querySelector('#vis-tabs .tab-btn.active');
     const tabType = activeTab ? activeTab.dataset.tab : 'pending';
-    const batches = DB.Batches.byStage('visual');
+    const batches = DB.Batches.byStage('visual', pendingSearch);
     document.getElementById('vis-content').innerHTML = tabType === 'pending' ? pendingTab(batches) : historyTab();
   }
 

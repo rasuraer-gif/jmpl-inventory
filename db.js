@@ -1224,9 +1224,12 @@ const DB = (() => {
             triggerDataChange('auditSessions');
           }
         }
-        // Ensure all unarchived Store (completed) + active WIP batches and their stageRecords are synced for accurate stock audit counts
-        if (typeof Batches !== 'undefined' && typeof Batches.fetchUnarchivedFromCloud === 'function') {
-          await Batches.fetchUnarchivedFromCloud().catch(() => {});
+        // Ensure all unarchived Store (completed) + active WIP + missing batches and their stageRecords are synced for accurate stock audit counts
+        if (typeof Batches !== 'undefined') {
+          const fetches = [];
+          if (typeof Batches.fetchUnarchivedFromCloud === 'function') fetches.push(Batches.fetchUnarchivedFromCloud().catch(() => {}));
+          if (typeof Batches.fetchMissingBatchesFromCloud === 'function') fetches.push(Batches.fetchMissingBatchesFromCloud().catch(() => {}));
+          if (fetches.length > 0) await Promise.all(fetches);
         }
         if (typeof Batches !== 'undefined' && typeof Batches.fetchMissingStageRecordsForActive === 'function') {
           Batches.fetchMissingStageRecordsForActive().catch(() => {});
@@ -3071,13 +3074,19 @@ const DB = (() => {
 
   function normalizeBatchUpdateFields(currentBatch, c) {
     const fields = { ...c };
-    if (currentBatch && currentBatch.status === 'missing' && fields.status === undefined) {
-      const checkStage = fields.currentStage !== undefined ? fields.currentStage : currentBatch.currentStage;
-      fields.status = (checkStage === 'store' ? 'completed' : 'active');
-      fields.isArchived = false;
-      fields.missingResolvedAt = new Date().toISOString();
-      if (typeof showToast === 'function') {
-        showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing to ${fields.status === 'completed' ? 'Completed (Store)' : 'Active'}!`, 'info');
+    if (currentBatch && currentBatch.status === 'missing') {
+      fields.missingResolvedAt = fields.missingResolvedAt || new Date().toISOString();
+      if (fields.status === undefined) {
+        const checkStage = fields.currentStage !== undefined ? fields.currentStage : currentBatch.currentStage;
+        fields.status = (checkStage === 'store' ? 'completed' : 'active');
+        fields.isArchived = false;
+        if (typeof showToast === 'function') {
+          showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing to ${fields.status === 'completed' ? 'Completed (Store)' : 'Active'}!`, 'info');
+        }
+      } else if (fields.status === 'completed') {
+        if (typeof showToast === 'function') {
+          showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing and moved to Store!`, 'info');
+        }
       }
     }
     if (fields.initialQty !== undefined) {
@@ -3199,7 +3208,7 @@ const DB = (() => {
               throw new Error('Batch no longer exists in Cloud database.');
             }
             const stageMismatch = op.expectedStage !== undefined && cloudData.currentStage !== op.expectedStage;
-            const statusMismatch = op.expectedStatus !== undefined && cloudData.status !== op.expectedStatus;
+            const statusMismatch = op.expectedStatus !== undefined && (Array.isArray(op.expectedStatus) ? !op.expectedStatus.includes(cloudData.status) : cloudData.status !== op.expectedStatus);
             if (stageMismatch || statusMismatch) {
               applyRemoteDocToCache('batches', cloudData.id, cloudData);
               rebuildIndexesForTable('batches');
@@ -3929,9 +3938,29 @@ const DB = (() => {
         return [];
       }
     },
-    byStage: (stage) => {
+    byStage: (stage, searchQuery = '') => {
       const list = batchesByStageIndex.get(stage);
       const res = list ? [...list] : getAll('batches').filter(r => r.currentStage === stage && r.status === 'active' && !r.isArchived && !(r.batchNo && (r.batchNo.includes('-REC-') || r.batchNo.includes('REC'))));
+      const cleanQ = String(searchQuery || '').trim().toLowerCase();
+      if (cleanQ) {
+        const cleanNorm = cleanQ.replace(/[\s\-_]/g, '');
+        const existingIds = new Set(res.map(b => b.id));
+        const allBatches = getAll('batches');
+        for (let i = 0; i < allBatches.length; i++) {
+          const b = allBatches[i];
+          if (!b || existingIds.has(b.id) || b.status !== 'missing' || b.currentStage !== stage) continue;
+          const bNo = String(b.batchNo || '').toLowerCase();
+          if (bNo.includes('-rec-') || bNo.includes('rec')) continue;
+          const bNoNorm = bNo.replace(/[\s\-_]/g, '');
+          const ib = b.internalBatchNo != null ? String(b.internalBatchNo).toLowerCase() : '';
+          const jm = String(b.jmrefNo || '').toLowerCase();
+          const pt = String(b.partNo || '').toLowerCase();
+          if (bNo.includes(cleanQ) || (cleanNorm && bNoNorm.includes(cleanNorm)) || ib.includes(cleanQ) || jm.includes(cleanQ) || pt.includes(cleanQ)) {
+            res.push(b);
+            existingIds.add(b.id);
+          }
+        }
+      }
       return res.sort((a, b) => ((Number(b.internalBatchNo) || 0) - (Number(a.internalBatchNo) || 0)) || (b.createdAt || '').localeCompare(a.createdAt || ''));
     },
     byStatus: (status) => getAll('batches').filter(r => r.status === status && !(r.batchNo && (r.batchNo.includes('-REC-') || r.batchNo.includes('REC')))),
@@ -3992,13 +4021,17 @@ const DB = (() => {
       const currentBatch = findById('batches', id) || {};
 
       // Auto-reactivate if a transaction/update occurs on a batch marked 'missing'
-      if (currentBatch.status === 'missing' && fields.status === undefined) {
-        const checkStage = fields.currentStage !== undefined ? fields.currentStage : currentBatch.currentStage;
-        fields.status = (checkStage === 'store' ? 'completed' : 'active');
-        fields.isArchived = false;
-        fields.missingResolvedAt = new Date().toISOString();
-        if (typeof showToast === 'function') {
-          showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing to ${fields.status === 'completed' ? 'Completed (Store)' : 'Active'}!`, 'info');
+      if (currentBatch.status === 'missing') {
+        fields.missingResolvedAt = fields.missingResolvedAt || new Date().toISOString();
+        if (fields.status === undefined) {
+          const checkStage = fields.currentStage !== undefined ? fields.currentStage : currentBatch.currentStage;
+          fields.status = (checkStage === 'store' ? 'completed' : 'active');
+          fields.isArchived = false;
+          if (typeof showToast === 'function') {
+            showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing to ${fields.status === 'completed' ? 'Completed (Store)' : 'Active'}!`, 'info');
+          }
+        } else if (fields.status === 'completed' && typeof showToast === 'function') {
+          showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing and moved to Store!`, 'info');
         }
       }
       
@@ -4077,13 +4110,17 @@ const DB = (() => {
       const currentBatch = findById('batches', id) || {};
 
       // Auto-reactivate if a transaction/update occurs on a batch marked 'missing'
-      if (currentBatch.status === 'missing' && fields.status === undefined) {
-        const checkStage = fields.currentStage !== undefined ? fields.currentStage : currentBatch.currentStage;
-        fields.status = (checkStage === 'store' ? 'completed' : 'active');
-        fields.isArchived = false;
-        fields.missingResolvedAt = new Date().toISOString();
-        if (typeof showToast === 'function') {
-          showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing to ${fields.status === 'completed' ? 'Completed (Store)' : 'Active'}!`, 'info');
+      if (currentBatch.status === 'missing') {
+        fields.missingResolvedAt = fields.missingResolvedAt || new Date().toISOString();
+        if (fields.status === undefined) {
+          const checkStage = fields.currentStage !== undefined ? fields.currentStage : currentBatch.currentStage;
+          fields.status = (checkStage === 'store' ? 'completed' : 'active');
+          fields.isArchived = false;
+          if (typeof showToast === 'function') {
+            showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing to ${fields.status === 'completed' ? 'Completed (Store)' : 'Active'}!`, 'info');
+          }
+        } else if (fields.status === 'completed' && typeof showToast === 'function') {
+          showToast(`⚡ Batch ${currentBatch.batchNo || ''} reactivated from Missing and moved to Store!`, 'info');
         }
       }
       
@@ -4289,27 +4326,56 @@ const DB = (() => {
       const expectedStage = latestRec.movedTo || latestRec.toStage || latestRec.stage;
       return { expectedStage, lastRecord: latestRec, recsCount: recs.length };
     },
+    STAGE_PROGRESSION_RANK: {
+      'production': 10,
+      'cryogenic': 20,
+      'deflashing': 20,
+      'waiting-trimming': 30,
+      'trimming': 40,
+      'post-curing': 50,
+      'waiting-visual': 60,
+      'visual': 70,
+      'gauge': 80,
+      'quality': 90,
+      'store': 100,
+      'completed': 100
+    },
+    isVerifiedStageDowngrade: (batch, targetStage, lastRecord) => {
+      if (!batch || !targetStage) return false;
+      const STAGE_RANK = Batches.STAGE_PROGRESSION_RANK;
+      const currentRank = STAGE_RANK[batch.currentStage] || 0;
+      const targetRank = STAGE_RANK[targetStage] || 0;
+      if (targetRank >= currentRank) return true;
+
+      if (!lastRecord) return false;
+      const notesLower = String(lastRecord.notes || '').toLowerCase();
+      // Never allow Stock Upload or initial Production records to pull a progressed batch back to production
+      if (lastRecord.movedFrom === 'Stock Upload') return false;
+      if (targetStage === 'production') {
+        const isExplicitAdminRollback = notesLower.includes('changed via batch by admin') && lastRecord.movedFrom === batch.currentStage;
+        if (!isExplicitAdminRollback) return false;
+      }
+
+      const recTime = lastRecord.createdAt ? new Date(lastRecord.createdAt).getTime() : (lastRecord.date ? new Date(lastRecord.date).getTime() : 0);
+      const batchTime = batch.updatedAt ? new Date(batch.updatedAt).getTime() : 0;
+      // An older StageRecord from before the batch's last update must never downgrade currentStage
+      if (recTime && batchTime && recTime < (batchTime - 60000)) {
+        return false;
+      }
+
+      const isExplicitBackwardMove = Boolean(
+        lastRecord.isRecheck ||
+        lastRecord.movedFrom === batch.currentStage ||
+        /recheck|rework|reprocess|realignment|changed via batch by admin/.test(notesLower)
+      );
+      return isExplicitBackwardMove;
+    },
     findStageMismatches: () => {
       const batches = activeBatchesMap.size > 0 
         ? Array.from(activeBatchesMap.values()) 
         : getAll('batches').filter(b => b && b.status === 'active' && !b.isArchived);
       const mismatches = [];
-
-      // Manufacturing stage progression order (higher rank = further along in lifecycle)
-      const STAGE_RANK = {
-        'production': 10,
-        'cryogenic': 20,
-        'deflashing': 20,
-        'waiting-trimming': 30,
-        'trimming': 40,
-        'post-curing': 50,
-        'waiting-visual': 60,
-        'visual': 70,
-        'gauge': 80,
-        'quality': 90,
-        'store': 100,
-        'completed': 100
-      };
+      const STAGE_RANK = Batches.STAGE_PROGRESSION_RANK;
 
       for (let i = 0; i < batches.length; i++) {
         const b = batches[i];
@@ -4319,38 +4385,33 @@ const DB = (() => {
         const info = Batches.getExpectedStage(b.id);
         if (!info || !info.expectedStage || b.currentStage === info.expectedStage) continue;
 
-        // SAFEGUARD: Prevent downgrading batches based on older/incomplete cached records
+        // SAFEGUARD: Never downgrade an active batch to an earlier stage (e.g. back to production)
+        // when stageRecords are missing/windowed or only reflect initial Stock Upload.
         const currentRank = STAGE_RANK[b.currentStage] || 0;
         const expectedRank = STAGE_RANK[info.expectedStage] || 0;
-        const lastRec = info.lastRecord;
-        const recTime = lastRec && (lastRec.createdAt ? new Date(lastRec.createdAt).getTime() : (lastRec.date ? new Date(lastRec.date).getTime() : 0));
-        const batchTime = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
-
-        // If the calculated expected stage is at an earlier stage than where the batch currently is,
-        // only skip if we actually see a supporting StageRecord for currentStage or cache lacks older records;
-        // if recs exist and NONE mention currentStage, flag it so corrupted batch.currentStage values are caught!
-        const recsForBatch = StageRecords.byBatch(b.id);
-        const hasRecordForCurrent = recsForBatch.some(r => r && (r.movedTo === b.currentStage || r.toStage === b.currentStage || r.stage === b.currentStage));
-        if (expectedRank < currentRank && recTime && batchTime && recTime < (batchTime - 60000) && hasRecordForCurrent) {
-          const notesLower = (lastRec && lastRec.notes) ? lastRec.notes.toLowerCase() : '';
-          const isExplicitRework = notesLower.includes('recheck') || notesLower.includes('rework') || notesLower.includes('audit');
-          if (!isExplicitRework) {
-            continue; // Skip false mismatch
-          }
+        if (expectedRank < currentRank && !Batches.isVerifiedStageDowngrade(b, info.expectedStage, info.lastRecord)) {
+          continue;
         }
 
         mismatches.push({
           batch: b,
           currentStage: b.currentStage,
           expectedStage: info.expectedStage,
-          lastRecord: info.lastRecord
+          lastRecord: info.lastRecord,
+          isDowngrade: expectedRank < currentRank
         });
       }
       return mismatches;
     },
-    syncStageFromRecords: async (batchId, targetStage, lastRecord) => {
+    syncStageFromRecords: async (batchId, targetStage, lastRecord, options = {}) => {
       const b = findById('batches', batchId);
       if (!b || !targetStage) return null;
+      const STAGE_RANK = Batches.STAGE_PROGRESSION_RANK;
+      const currentRank = STAGE_RANK[b.currentStage] || 0;
+      const targetRank = STAGE_RANK[targetStage] || 0;
+      if (targetRank < currentRank && !options.allowDowngrade && !Batches.isVerifiedStageDowngrade(b, targetStage, lastRecord)) {
+        throw new Error(`Refused stage rollback for ${b.batchNo || batchId}: cannot downgrade "${b.currentStage}" to earlier stage "${targetStage}" without an explicit rework/admin record.`);
+      }
       const updates = { currentStage: targetStage };
       if (targetStage === 'store') {
         updates.status = 'completed';
@@ -4425,6 +4486,9 @@ const DB = (() => {
           if (changed) {
             rebuildIndexesForTable('stageRecords');
             saveLocal('stageRecords');
+          }
+          if (typeof Batches.fetchMissingStageRecordsForActive === 'function') {
+            await Batches.fetchMissingStageRecordsForActive().catch(() => {});
           }
         } catch (err) {
           console.warn('[DB] Deep scan stageRecords warning:', err.message);
@@ -5693,6 +5757,16 @@ const DB = (() => {
       const promises = [];
       const fetchedBatchIds = new Set();
 
+      if (reportKey === 'audit-missing-batches' || reportKey === 'stock-audit') {
+        if (typeof AuditSessions !== 'undefined' && typeof AuditSessions.fetchRemote === 'function') promises.push(AuditSessions.fetchRemote());
+        if (typeof AuditRecords !== 'undefined' && typeof AuditRecords.fetchAll === 'function') promises.push(AuditRecords.fetchAll());
+        if (typeof Batches !== 'undefined') {
+          if (typeof Batches.fetchUnarchivedFromCloud === 'function') promises.push(Batches.fetchUnarchivedFromCloud());
+          if (typeof Batches.fetchMissingBatchesFromCloud === 'function') promises.push(Batches.fetchMissingBatchesFromCloud());
+          if (typeof Batches.fetchRejectedBatchesFromCloud === 'function') promises.push(Batches.fetchRejectedBatchesFromCloud());
+        }
+      }
+
       if (reportKey && reportKey.startsWith('rm-')) {
         if (typeof RawMaterials.fetchFromCloud === 'function') promises.push(RawMaterials.fetchFromCloud());
         if (typeof GrnRecords.fetchFromCloud === 'function') promises.push(GrnRecords.fetchFromCloud());
@@ -5823,6 +5897,26 @@ const DB = (() => {
 
       // 3. Whenever reports are pulled, pull required batches also for all referenced stage records
       const missingBatchIds = [...fetchedBatchIds].filter(id => id && !idIndex.batches?.has(id));
+      if (reportKey === 'audit-missing-batches' && Array.isArray(cache.auditSessions)) {
+        const snapIds = new Set(missingBatchIds);
+        for (const sess of cache.auditSessions) {
+          if (!sess) continue;
+          if (typeof sess.snapshotMissingCompact === 'string' && sess.snapshotMissingCompact.trim()) {
+            try {
+              const arr = JSON.parse(sess.snapshotMissingCompact);
+              if (Array.isArray(arr)) arr.forEach(r => { if (Array.isArray(r) && r[0] && !idIndex.batches?.has(r[0])) snapIds.add(r[0]); });
+            } catch (e) {}
+          }
+          if (typeof sess.snapshotMissingIdsCompact === 'string' && sess.snapshotMissingIdsCompact.trim()) {
+            try {
+              const arr = JSON.parse(sess.snapshotMissingIdsCompact);
+              if (Array.isArray(arr)) arr.forEach(id => { if (id && !idIndex.batches?.has(id)) snapIds.add(id); });
+            } catch (e) {}
+          }
+        }
+        missingBatchIds.length = 0;
+        missingBatchIds.push(...snapIds);
+      }
       if (missingBatchIds.length > 0 && typeof Batches.fetchByIds === 'function') {
         await Batches.fetchByIds(missingBatchIds);
       }

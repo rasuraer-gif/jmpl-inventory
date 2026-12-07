@@ -1502,7 +1502,8 @@ const App = (() => {
       if (b && b.batchNo && b.batchNo.trim() === text) {
         const ib = b.internalBatchNo || null;
         const ibText = ib ? ` <span style="font-size:10.5px;color:var(--accent-teal);font-weight:600;">(IB: ${ib})</span>` : '';
-        td.innerHTML = `<span class="clickable-batch font-semibold text-blue" style="cursor:pointer;text-decoration:underline;" onclick="event.stopPropagation(); App.showBatchGenealogy('${text}')" title="Click to view Batch Genealogy & Details">${text}</span>${ibText}`;
+        const missingTag = b.status === 'missing' ? ` <span class="badge badge-red" style="font-size:10px;margin-left:5px;vertical-align:middle;" title="Marked Missing in Stock Audit — transact to reactivate">🚨 Missing</span>` : '';
+        td.innerHTML = `<span class="clickable-batch font-semibold text-blue" style="cursor:pointer;text-decoration:underline;" onclick="event.stopPropagation(); App.showBatchGenealogy('${text}')" title="Click to view Batch Genealogy & Details">${text}</span>${ibText}${missingTag}`;
       }
     }
   }
@@ -1729,7 +1730,13 @@ const App = (() => {
         
         matchedBatches.forEach(b => {
           const stageLabel = (typeof STAGE_LABELS !== 'undefined' && STAGE_LABELS[b.currentStage]) ? STAGE_LABELS[b.currentStage] : (b.currentStage || 'Unknown');
-          const statusBadge = b.status === 'completed' ? '<span class="badge badge-green">Completed</span>' : (b.status === 'rejected' ? '<span class="badge badge-red">Rejected</span>' : `<span class="stage-chip ${b.currentStage}">${stageLabel}</span>`);
+          const statusBadge = b.status === 'missing'
+            ? `<span class="badge badge-red">🚨 Missing</span> <span class="stage-chip ${b.currentStage}">${stageLabel}</span>`
+            : (b.status === 'completed'
+              ? '<span class="badge badge-green">Completed</span>'
+              : (b.status === 'rejected'
+                ? '<span class="badge badge-red">Rejected</span>'
+                : `<span class="stage-chip ${b.currentStage}">${stageLabel}</span>`));
           const qty = b.initialQty || 0;
 
           html += `
@@ -1849,77 +1856,77 @@ const App = (() => {
       switch (stage) {
         case 'production':
           if (typeof ProductionModule !== 'undefined' && typeof ProductionModule.filterPending === 'function') {
-            ProductionModule.filterPending(batchNo);
+            ProductionModule.filterPending(batchNo, true);
             const inp = document.getElementById('prod-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'cryogenic':
           if (typeof CryogenicModule !== 'undefined' && typeof CryogenicModule.filterPending === 'function') {
-            CryogenicModule.filterPending(batchNo);
+            CryogenicModule.filterPending(batchNo, true);
             const inp = document.getElementById('cryo-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'deflashing':
           if (typeof DeflashingModule !== 'undefined' && typeof DeflashingModule.filterPending === 'function') {
-            DeflashingModule.filterPending(batchNo);
+            DeflashingModule.filterPending(batchNo, true);
             const inp = document.getElementById('de-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'trimming':
           if (typeof TrimmingModule !== 'undefined' && typeof TrimmingModule.filterPending === 'function') {
-            TrimmingModule.filterPending(batchNo);
+            TrimmingModule.filterPending(batchNo, true);
             const inp = document.getElementById('trim-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'waiting-trimming':
           if (typeof WaitingTrimmingModule !== 'undefined' && typeof WaitingTrimmingModule.filterPending === 'function') {
-            WaitingTrimmingModule.filterPending(batchNo);
+            WaitingTrimmingModule.filterPending(batchNo, true);
             const inp = document.getElementById('wt-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'post-curing':
           if (typeof PostCuringModule !== 'undefined' && typeof PostCuringModule.filterPending === 'function') {
-            PostCuringModule.filterPending(batchNo);
+            PostCuringModule.filterPending(batchNo, true);
             const inp = document.getElementById('pc-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'waiting-visual':
           if (typeof WaitingVisualModule !== 'undefined' && typeof WaitingVisualModule.filterPending === 'function') {
-            WaitingVisualModule.filterPending(batchNo);
+            WaitingVisualModule.filterPending(batchNo, true);
             const inp = document.getElementById('wv-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'visual':
           if (typeof VisualModule !== 'undefined' && typeof VisualModule.filterPending === 'function') {
-            VisualModule.filterPending(batchNo);
+            VisualModule.filterPending(batchNo, true);
             const inp = document.getElementById('vis-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'gauge':
           if (typeof GaugeModule !== 'undefined' && typeof GaugeModule.filterPending === 'function') {
-            GaugeModule.filterPending(batchNo);
+            GaugeModule.filterPending(batchNo, true);
             const inp = document.getElementById('gauge-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'quality':
           if (typeof QualityModule !== 'undefined' && typeof QualityModule.filterPending === 'function') {
-            QualityModule.filterPending(batchNo);
+            QualityModule.filterPending(batchNo, true);
             const inp = document.getElementById('qf-pending-search');
             if (inp) inp.value = batchNo;
           }
           break;
         case 'store':
           if (typeof StoreModule !== 'undefined' && typeof StoreModule.filterCompletedBatches === 'function') {
-            StoreModule.filterCompletedBatches(batchNo);
+            StoreModule.filterCompletedBatches(batchNo, true);
             const inp = document.getElementById('store-batch-search');
             if (inp) inp.value = batchNo;
           }
@@ -1934,6 +1941,21 @@ const App = (() => {
   function navigateToBatch(batch) {
     if (!batch) return;
     const batchNo = batch.batchNo || '';
+
+    if (batch.status === 'missing') {
+      const targetStage = batch.currentStage || 'production';
+      if (targetStage === 'store') {
+        showToast(`🚨 Missing batch "${batchNo}" located in Store — ready to reactivate`, 'warning');
+        navigate('store');
+        filterStageScreenForBatch('store', batchNo);
+        return;
+      }
+      const stageName = (typeof STAGE_LABELS !== 'undefined' && STAGE_LABELS[targetStage]) ? STAGE_LABELS[targetStage] : targetStage;
+      showToast(`🚨 Missing batch "${batchNo}" located in ${stageName} — transact to reactivate!`, 'warning');
+      navigate(targetStage);
+      filterStageScreenForBatch(targetStage, batchNo);
+      return;
+    }
 
     if (batch.status === 'completed') {
       showToast(`Batch "${batchNo}" is in Store`, 'success');
@@ -1952,15 +1974,65 @@ const App = (() => {
     filterStageScreenForBatch(batch.currentStage, batchNo);
   }
 
-  function routeScannedBatch(batchNo) {
+  async function routeScannedBatch(batchNo) {
     if (!batchNo) return;
-    const q = batchNo.trim().toLowerCase();
-    const batch = DB.Batches.all().find(b => (b.batchNo || '').trim().toLowerCase() === q || (b.internalBatchNo != null && String(b.internalBatchNo).trim().toLowerCase() === q));
-    if (!batch) {
-      showToast(`Batch "${batchNo}" not found in system`, 'error');
+    const clean = String(batchNo).trim();
+    const q = clean.toLowerCase();
+    const qNorm = q.replace(/[\s\-_]/g, '');
+
+    const searchList = () => (typeof DB !== 'undefined' && DB.Batches && DB.Batches.allIncludeArchived)
+      ? DB.Batches.allIncludeArchived()
+      : ((typeof DB !== 'undefined' && DB.Batches && DB.Batches.all) ? DB.Batches.all() : []);
+
+    const findExact = (list) => list.find(b => {
+      if (!b) return false;
+      const bNo = (b.batchNo || '').trim().toLowerCase();
+      const ib = b.internalBatchNo != null ? String(b.internalBatchNo).trim().toLowerCase() : '';
+      const firstPart = bNo.split(' ')[0];
+      return bNo === q || ib === q || (firstPart && firstPart === q);
+    });
+
+    let batch = findExact(searchList());
+
+    if (!batch && typeof DB !== 'undefined' && DB.Batches && DB.Batches.fetchRemoteByNo) {
+      try { batch = await DB.Batches.fetchRemoteByNo(clean); } catch(e) {}
+    }
+
+    if (batch) {
+      navigateToBatch(batch);
       return;
     }
-    navigateToBatch(batch);
+
+    // Fallback to partial / normalized search (local + cloud) so manual Quick Scan search finds missing batches too
+    if (clean.length >= 2 && typeof DB !== 'undefined' && DB.Batches && DB.Batches.searchCloud) {
+      try { await DB.Batches.searchCloud(clean); } catch(e) {}
+    }
+
+    const partialMatches = searchList().filter(b => {
+      if (!b) return false;
+      const bNo = (b.batchNo || '').toLowerCase();
+      const bNoNorm = bNo.replace(/[\s\-_]/g, '');
+      const ib = b.internalBatchNo != null ? String(b.internalBatchNo).toLowerCase() : '';
+      return bNo.includes(q) || (qNorm && bNoNorm.includes(qNorm)) || ib.includes(q);
+    });
+
+    if (partialMatches.length === 1) {
+      navigateToBatch(partialMatches[0]);
+      return;
+    }
+
+    if (partialMatches.length > 1) {
+      const inp = document.getElementById('global-search-input');
+      if (inp) {
+        inp.value = clean;
+        inp.focus();
+        onGlobalSearchInput(clean);
+        showToast(`Found ${partialMatches.length} matching batches for "${clean}" — select one to open`, 'info');
+        return;
+      }
+    }
+
+    showToast(`Batch "${batchNo}" not found in system`, 'error');
   }
 
   function getBatchCurrentQty(batchId) {
@@ -2576,6 +2648,15 @@ const App = (() => {
           <button class="modal-close" onclick="document.getElementById('genealogy-modal-overlay').classList.add('hidden')">&#x2715;</button>
         </div>
         <div class="modal-body" style="padding:20px; max-height:80vh; overflow-y:auto;">
+          ${b.status === 'missing' ? `
+            <div style="background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.35); border-radius:10px; padding:12px 14px; margin-bottom:16px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+              <div>
+                <div style="font-size:13px; font-weight:700; color:#dc2626;">🚨 This batch is currently marked as Missing (Stock Audit Discrepancy)</div>
+                <div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">Performing any stage transaction on this batch will automatically reactivate it.</div>
+              </div>
+              <button class="btn btn-primary btn-sm" onclick="document.getElementById('genealogy-modal-overlay').classList.add('hidden'); App.routeScannedBatch('${escapeHtml(b.batchNo).replace(/'/g, '&#39;')}');">⚡ Open in ${escapeHtml((STAGE_LABELS[b.currentStage] || b.currentStage || 'Stage'))} to Transact →</button>
+            </div>
+          ` : ''}
           <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:16px; margin-bottom:20px;">
             <div>
               <span class="text-xs text-muted" style="text-transform:uppercase;font-weight:600;">Batch Number</span>
@@ -2957,7 +3038,7 @@ const App = (() => {
     }
   }
 
-  return { navigate, init, toggleReportsMenu, toggleDcMenu, toggleReportGroup, REPORT_GROUPS, openChangePasswordModal, changePassword, runQuickScan, showBatchGenealogy, openBatchDetailsModal: showBatchGenealogy, formatBatchCell, applyBatchTagsToContainer, getStageAgingChip, clearPendingRefresh, withButtonLoading, get current() { return currentModule; }, changeDashboardMonth: (val) => { dashboardMonth = val; renderDashboard(); }, toggleAllStageChecks, bulkPrintStageSelected, onGlobalSearchFocus, onGlobalSearchInput, selectBatchFromSearch, closeGlobalSearch, debounce };
+  return { navigate, init, toggleReportsMenu, toggleDcMenu, toggleReportGroup, REPORT_GROUPS, openChangePasswordModal, changePassword, runQuickScan, routeScannedBatch, showBatchGenealogy, openBatchDetailsModal: showBatchGenealogy, formatBatchCell, applyBatchTagsToContainer, getStageAgingChip, clearPendingRefresh, withButtonLoading, get current() { return currentModule; }, changeDashboardMonth: (val) => { dashboardMonth = val; renderDashboard(); }, toggleAllStageChecks, bulkPrintStageSelected, onGlobalSearchFocus, onGlobalSearchInput, selectBatchFromSearch, closeGlobalSearch, debounce };
 })();
 window.App = App;
 window.getStageAgingChip = App.getStageAgingChip;
@@ -3768,8 +3849,8 @@ function renderDashboard() {
       </div>`;
   }).join('');
 
-  // Recent batches
-  const recentBatches = [...batches].sort((a,b) => b.createdAt.localeCompare(a.createdAt)).slice(0,8);
+  // Recent batches (exclude missing batches on default Dashboard view)
+  const recentBatches = [...batches].filter(b => b && b.status !== 'missing').sort((a,b) => (b.createdAt || '').localeCompare(a.createdAt || '')).slice(0,8);
 
   // Group stage records for thisMonth in a single O(N) pass
   const stageRecordsThisMonth = [];
